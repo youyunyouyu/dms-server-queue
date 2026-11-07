@@ -1,4 +1,5 @@
 worker:
-	go run cmd\dms-server-queue\main.go worker
-api:	
-	go run ./cmd/dms-server-queue/main.go api
+	go run ./cmd/dms-queue worker
+
+enqueue-ping:
+	go run ./cmd/dms-queue enqueue-ping

@@ -20,25 +20,32 @@ go mod tidy
 
 ## Local smoke test
 
-Copy `.env.example` to `.env` and configure the Redis connection. Start a worker:
+Copy the config template and fill in the Redis connection:
 
 ```bash
-go run ./cmd/dms-server-queue worker
+cp configs/config.example.yaml configs/config.yaml
+```
+
+Start a worker:
+
+```bash
+go run ./cmd/dms-queue worker
 ```
 
 In another terminal enqueue a test task:
 
-```bash
-go run ./cmd/dms-server-queue enqueue
+```powershell
+./scripts/enqueue-ping.ps1
 ```
 
-The worker should log `ping task consumed`.
+The worker should log `task completed` with `task_id`, `task_type`, `queue`,
+`producer_id`, `correlation_id` and `elapsed_ms`.
 
 ## ECS deployment
 
 ```bash
-cp .env.example .env
-# Edit .env; never commit it.
+cp configs/config.example.yaml configs/config.yaml
+# Edit configs/config.yaml; never commit it.
 docker compose config
 docker compose up -d --build
 docker compose logs -f queue-worker
@@ -63,24 +70,44 @@ ss -lntp | grep 6379
 
 Redis DB 5 is an example. Confirm it is unused and that Redis is standalone: Redis Cluster generally supports DB 0 only. A logical DB does not isolate memory, CPU, persistence or eviction policy. Check existing Redis persistence and `maxmemory-policy` before production use.
 
-## Environment variables
+## Configuration
 
-| Variable | Default | Meaning |
-|---|---|---|
-| REDIS_ADDR | host.docker.internal:6379 | Redis address |
-| REDIS_USERNAME | empty | Redis ACL username |
-| REDIS_PASSWORD | empty | Redis password |
-| REDIS_DB | 5 | Redis logical DB |
-| WORKER_CONCURRENCY | 10 | Worker concurrency |
-| DEFAULT_QUEUE | default | Smoke-test queue |
-| PING_MAX_RETRY | 5 | Smoke-test retry limit |
-| LOG_LEVEL | info | debug/info/warn/error |
+The worker reads `configs/config.yaml` (path relative to the working directory).
+The file is git-ignored; `configs/config.example.yaml` is the committed template.
+Unknown fields and invalid values fail fast at startup.
 
-`configs/config.example.yaml` is a reference only; this starter currently reads environment variables.
+```yaml
+app:
+  name: dms-server-queue
+  environment: development
+  log_level: info          # debug/info/warn/error
+redis:
+  addr: redis.example.internal:6379
+  username: ""
+  password: change-me
+  db: 5                    # standalone Redis supports 0-15
+worker:
+  concurrency: 10
+  shutdown_timeout: 30s
+  default_queue: default   # must exist in queues
+queues:
+  critical: 6
+  default: 3
+  low: 1
+```
+
+Shutdown waits up to `worker.shutdown_timeout` for in-flight tasks. The
+`system:ping` retry limit and timeout live in the `domain/task` registry, not in
+the configuration file.
+
+Docker Compose bind-mounts `configs/config.yaml` into the worker container, so
+credentials are never baked into the image. Asynqmon is a third-party dashboard
+that cannot read this file; its CLI flags are still supplied through the
+`DMS_QUEUE_REDIS_*` variables in `.env` (see `.env.example`).
 
 ## Security
 
-- Keep `.env` out of Git.
+- Keep `configs/config.yaml` and `.env` out of Git.
 - Restrict Redis network access and use ACL/password authentication.
 - Asynqmon is loopback-bound and read-only in this starter.
 - Keep Asynqmon behind SSH/VPN or an authenticated reverse proxy.
@@ -88,4 +115,4 @@ Redis DB 5 is an example. Confirm it is unused and that Redis is standalone: Red
 
 ## Scope
 
-This is the foundation/smoke-test starter. It includes a worker and CLI enqueue command. HTTP Gateway, business handlers, durable idempotency, metrics endpoint and automated deployment are future stages.
+This is the foundation/smoke-test starter. It includes a worker and the `enqueue-ping` CLI command. HTTP Gateway, business handlers, durable idempotency, metrics endpoint and automated deployment are future stages.

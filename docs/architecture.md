@@ -196,6 +196,52 @@ dms-server-queue/
 }
 ```
 
+### 统一任务信封（schema_version 1）
+
+所有任务使用 Asynq task payload 承载统一信封，任务类型由 Asynq 的 task type 表示，不重复放入信封：
+
+```json
+{
+  "schema_version": 1,
+  "producer_id": "system",
+  "correlation_id": "request-id",
+  "idempotency_key": "",
+  "data": {
+    "message": "hello"
+  }
+}
+```
+
+字段说明：
+
+- `schema_version`：必填，整数，当前仅支持 `1`。
+- `producer_id`：必填，非空字符串；系统内部任务的默认值为 `system`。
+- `correlation_id`：建议填写，用于串联投递与消费日志，可为空。
+- `idempotency_key`：可选，空字符串表示不提供；业务幂等策略落地后使用。
+- `data`：必填，任务业务载荷对象，必须是合法 JSON，不能为 `null`。
+
+### system:ping
+
+`system:ping` 是运维冒烟与端到端验证任务，Payload 为：
+
+```json
+{
+  "schema_version": 1,
+  "producer_id": "system",
+  "correlation_id": "request-id",
+  "idempotency_key": "",
+  "data": {
+    "message": "hello from dms-queue"
+  }
+}
+```
+
+`data` 字段：
+
+- `message`：字符串，冒烟消息内容。
+
+队列与执行参数由任务注册表定义：默认队列 `default`，超时 30s，最大重试 5 次，允许队列 `critical`、`default`、`low`。
+
 协议变更规则：
 
 1. 新增可选字段通常比删除/改名字段更兼容。

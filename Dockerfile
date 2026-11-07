@@ -4,7 +4,7 @@ RUN apk add --no-cache ca-certificates git
 COPY go.mod ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/dms-server-queue ./cmd/dms-server-queue
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/dms-server-queue ./cmd/dms-queue
 
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata && addgroup -S app && adduser -S app -G app

@@ -1,4 +1,4 @@
-# Reference only: this starter currently loads environment variables.
+# 配置模板：复制为 configs/config.yaml 后修改，真实配置文件不入库。
 app:
   name: dms-server-queue
   environment: development
@@ -10,7 +10,8 @@ redis:
   db: 5
 worker:
   concurrency: 10
-  shutdown_timeout: 25s
+  shutdown_timeout: 30s
+  default_queue: default
 queues:
   critical: 6
   default: 3

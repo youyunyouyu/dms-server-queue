@@ -26,7 +26,7 @@ Go 版本必须以仓库 `go.mod`、Docker 构建镜像和 CI 镜像三者一致
 | HTTP Router | Gin | `github.com/gin-gonic/gin` | Gateway 使用 |
 | Queue | Asynq | `github.com/hibiken/asynq` | 核心队列引擎 |
 | Admin UI | Asynqmon | `github.com/hibiken/asynqmon` | 按选定版本和集成方式部署 |
-| Config | Viper | `github.com/spf13/viper` | 需要 YAML、环境变量合并时使用 |
+| Config | yaml.v3 | `gopkg.in/yaml.v3` | 单文件 YAML 配置，启动时严格解析和校验 |
 | Logging | Zap | `go.uber.org/zap` | 结构化日志 |
 | Validation | validator | `github.com/go-playground/validator/v10` | 对复杂请求结构做字段校验 |
 | Assertions | Testify | `github.com/stretchr/testify` | 测试断言和 mock 辅助 |
@@ -59,7 +59,7 @@ Asynq 的具体选项必须按当前锁定版本的 API 和官方文档确认，
 ## 4. Redis 使用约定
 
 - Redis 是 Asynq 的后端，不在本项目中默认另起 Redis。
-- 生产连接参数通过 Secret/环境变量注入。
+- 生产连接参数写在 `configs/config.yaml`，该文件不入库。
 - 需明确隔离策略：独立 DB、独立 key prefix 或独立 Redis 实例，按现有 Redis 运维条件决定。
 - 如果业务需要直接访问 Redis，使用 go-redis；不要通过非公开方式获取 Asynq 内部 Redis 连接。
 - 不在业务代码中到处创建 Redis Client；通过 Composition Root 创建并管理生命周期。
@@ -75,12 +75,13 @@ Asynq 的具体选项必须按当前锁定版本的 API 和官方文档确认，
 - 统一添加 service、environment、version 等字段。
 - 禁止记录密钥和完整认证信息。
 
-### Viper
+### YAML 配置
 
 - 配置结构应强类型化，并在启动时校验。
-- 配置优先级应在代码中明确，例如：默认值 < 配置文件 < 环境变量。
-- 环境变量命名统一使用 `DMS_QUEUE_` 前缀。
-- `.env.example` 只能包含占位值，不包含真实密码。
+- 应用只读取 `configs/config.yaml`，不再从环境变量覆盖配置。
+- 未知配置字段视为错误，避免拼写错误被静默忽略。
+- `configs/config.yaml` 不入库，`configs/config.example.yaml` 只包含占位值。
+- 环境变量仅用于 Asynqmon 监控容器的 CLI 参数，与应用配置无关。
 
 ## 6. 测试技术栈
 

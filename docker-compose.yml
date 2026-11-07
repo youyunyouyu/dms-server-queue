@@ -7,8 +7,9 @@ services:
     container_name: dms-server-queue-worker
     command: ["worker"]
     restart: unless-stopped
-    env_file:
-      - .env
+    volumes:
+      # Worker 只读取挂载的 YAML 配置，凭据不会打进镜像。
+      - ./configs/config.yaml:/app/configs/config.yaml:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     init: true
@@ -26,9 +27,9 @@ services:
     container_name: dms-server-queue-monitor
     restart: unless-stopped
     command:
-      - --redis-addr=${REDIS_ADDR:-host.docker.internal:6379}
-      - --redis-db=${REDIS_DB:-5}
-      - --redis-password=${REDIS_PASSWORD:-}
+      - --redis-addr=${DMS_QUEUE_REDIS_ADDR:-host.docker.internal:6379}
+      - --redis-db=${DMS_QUEUE_REDIS_DB:-5}
+      - --redis-password=${DMS_QUEUE_REDIS_PASSWORD:-}
       - --port=8080
       - --read-only
     extra_hosts:
