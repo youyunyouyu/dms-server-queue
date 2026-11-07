@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,14 +18,21 @@ const DefaultPath = "configs/config.yaml"
 
 // 默认值遵循项目已确认的基线：优雅关闭 30s、默认队列 default、日志级别 info。
 const (
-	defaultQueue    = "default"
-	defaultShutdown = 30 * time.Second
-	defaultLogLevel = "info"
+	defaultQueue      = "default"
+	defaultShutdown   = 30 * time.Second
+	defaultLogLevel   = "info"
+	defaultListenAddr = "127.0.0.1:8080"
 )
+
+// GatewayConfig 是 gateway 子命令的 HTTP 监听配置。
+type GatewayConfig struct {
+	ListenAddr string
+}
 
 // Config 是进程启动所需的强类型配置。
 type Config struct {
 	Redis           asynq.RedisClientOpt
+	Gateway         GatewayConfig
 	Concurrency     int
 	Queues          map[string]int
 	DefaultQueue    string
@@ -44,6 +53,9 @@ type fileConfig struct {
 		Password string `yaml:"password"`
 		DB       int    `yaml:"db"`
 	} `yaml:"redis"`
+	Gateway struct {
+		ListenAddr string `yaml:"listen_addr"`
+	} `yaml:"gateway"`
 	Worker struct {
 		Concurrency     int    `yaml:"concurrency"`
 		ShutdownTimeout string `yaml:"shutdown_timeout"`
@@ -108,6 +120,11 @@ func (raw fileConfig) toConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	listenAddr, err := parseListenAddr(raw.Gateway.ListenAddr)
+	if err != nil {
+		return Config{}, err
+	}
+
 	defaultQueueName := strings.TrimSpace(raw.Worker.DefaultQueue)
 	if defaultQueueName == "" {
 		defaultQueueName = defaultQueue
@@ -123,12 +140,35 @@ func (raw fileConfig) toConfig() (Config, error) {
 			Password: raw.Redis.Password,
 			DB:       raw.Redis.DB,
 		},
+		Gateway: GatewayConfig{
+			ListenAddr: listenAddr,
+		},
 		Concurrency:     concurrency,
 		Queues:          queues,
 		DefaultQueue:    defaultQueueName,
 		ShutdownTimeout: shutdown,
 		LogLevel:        level,
 	}, nil
+}
+
+// parseListenAddr 校验 gateway.listen_addr 是否为合法的 host:port；为空时使用默认值。
+func parseListenAddr(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultListenAddr, nil
+	}
+
+	host, port, err := net.SplitHostPort(value)
+	if err != nil {
+		return "", fmt.Errorf("gateway.listen_addr must be in host:port form such as 127.0.0.1:8080: %w", err)
+	}
+
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("gateway.listen_addr port must be between 1 and 65535, got %q", port)
+	}
+
+	return net.JoinHostPort(host, port), nil
 }
 
 // parseDuration 解析 worker.shutdown_timeout；为空时使用基线默认值。

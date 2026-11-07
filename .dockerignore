@@ -6,3 +6,14 @@ bin/
 dist/
 .idea/
 .vscode/
+# 真实配置含 Redis 凭据，绝不进入构建上下文
+configs/config.yaml
+# BMad 工作区、文档与本地代理配置与镜像无关
+_bmad/
+_bmad-output/
+docs/
+agent/
+.agents/
+.claude/
+deployments/
+.screenshots/

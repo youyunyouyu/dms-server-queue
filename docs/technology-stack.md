@@ -81,7 +81,8 @@ Asynq 的具体选项必须按当前锁定版本的 API 和官方文档确认，
 - 应用只读取 `configs/config.yaml`，不再从环境变量覆盖配置。
 - 未知配置字段视为错误，避免拼写错误被静默忽略。
 - `configs/config.yaml` 不入库，`configs/config.example.yaml` 只包含占位值。
-- 环境变量仅用于 Asynqmon 监控容器的 CLI 参数，与应用配置无关。
+- 环境变量仅用于 Compose 部署编排与 Asynqmon 监控容器的 CLI 参数，与应用配置无关。
+- 该决策已通过 ADR 正式修订 AD-8，见 `docs/adr/0001-config-source-yaml.md`。
 
 ## 6. 测试技术栈
 

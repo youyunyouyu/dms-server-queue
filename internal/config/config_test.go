@@ -20,6 +20,8 @@ redis:
   username: ""
   password: secret
   db: 5
+gateway:
+  listen_addr: 127.0.0.1:8080
 worker:
   concurrency: 10
   shutdown_timeout: 30s
@@ -55,6 +57,9 @@ func TestLoadFromFile(t *testing.T) {
 	if cfg.Redis.Password != "secret" {
 		t.Fatalf("Redis.Password = %q, want secret", cfg.Redis.Password)
 	}
+	if cfg.Gateway.ListenAddr != "127.0.0.1:8080" {
+		t.Fatalf("Gateway.ListenAddr = %q, want 127.0.0.1:8080", cfg.Gateway.ListenAddr)
+	}
 	if cfg.Concurrency != 10 {
 		t.Fatalf("Concurrency = %d, want 10", cfg.Concurrency)
 	}
@@ -76,6 +81,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	content := strings.Replace(validYAML, "  log_level: info\n", "", 1)
 	content = strings.Replace(content, "  shutdown_timeout: 30s\n", "", 1)
 	content = strings.Replace(content, "  default_queue: default\n", "", 1)
+	content = strings.Replace(content, "gateway:\n  listen_addr: 127.0.0.1:8080\n", "", 1)
 
 	cfg, err := Load(writeConfig(t, content))
 	if err != nil {
@@ -89,6 +95,9 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if cfg.DefaultQueue != "default" {
 		t.Fatalf("DefaultQueue = %q, want default", cfg.DefaultQueue)
+	}
+	if cfg.Gateway.ListenAddr != "127.0.0.1:8080" {
+		t.Fatalf("Gateway.ListenAddr = %q, want default 127.0.0.1:8080", cfg.Gateway.ListenAddr)
 	}
 }
 
@@ -132,6 +141,9 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "unknown default queue", old: "default_queue: default", new: "default_queue: unknown", wantKey: "worker.default_queue"},
 		{name: "zero queue weight", old: "default: 3", new: "default: 0", wantKey: "queues.default"},
 		{name: "empty queues", old: "queues:\n  critical: 6\n  default: 3\n  low: 1\n", new: "queues: {}\n", wantKey: "queues"},
+		{name: "listen addr without port", old: "listen_addr: 127.0.0.1:8080", new: `listen_addr: "8080"`, wantKey: "gateway.listen_addr"},
+		{name: "listen addr port out of range", old: "listen_addr: 127.0.0.1:8080", new: "listen_addr: 127.0.0.1:70000", wantKey: "gateway.listen_addr"},
+		{name: "listen addr non-numeric port", old: "listen_addr: 127.0.0.1:8080", new: "listen_addr: 127.0.0.1:http", wantKey: "gateway.listen_addr"},
 	}
 
 	for _, testCase := range tests {

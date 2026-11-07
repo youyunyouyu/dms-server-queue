@@ -14,7 +14,7 @@ cache:
 
 verify:
   stage: verify
-  image: golang:1.27.4
+  image: golang:1.27.3
   script:
     - go mod download
     - test -z "$(gofmt -l .)"

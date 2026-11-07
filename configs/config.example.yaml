@@ -8,6 +8,9 @@ redis:
   username: ""
   password: change-me
   db: 5
+gateway:
+  # gateway 仅容器内监听，不发布到宿主机公网端口。
+  listen_addr: 127.0.0.1:8080
 worker:
   concurrency: 10
   shutdown_timeout: 30s
