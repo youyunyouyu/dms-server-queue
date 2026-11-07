@@ -1,0 +1,17 @@
+# Reference only: this starter currently loads environment variables.
+app:
+  name: dms-server-queue
+  environment: development
+  log_level: info
+redis:
+  addr: redis.example.internal:6379
+  username: ""
+  password: change-me
+  db: 5
+worker:
+  concurrency: 10
+  shutdown_timeout: 25s
+queues:
+  critical: 6
+  default: 3
+  low: 1

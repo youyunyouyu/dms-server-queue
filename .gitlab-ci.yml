@@ -1,0 +1,37 @@
+stages:
+  - verify
+  - build
+
+variables:
+  GOTOOLCHAIN: local
+  GOPROXY: https://proxy.golang.org,direct
+  GOMODCACHE: $CI_PROJECT_DIR/.go/pkg/mod
+
+cache:
+  key: "$CI_COMMIT_REF_SLUG"
+  paths:
+    - .go/pkg/mod/
+
+verify:
+  stage: verify
+  image: golang:1.27.4
+  script:
+    - go mod download
+    - test -z "$(gofmt -l .)"
+    - go vet ./...
+    - go test -race ./...
+    - go build ./...
+
+docker-build:
+  stage: build
+  image: docker:27-cli
+  services:
+    - name: docker:27-dind
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - docker build -t dms-server-queue:$CI_COMMIT_SHORT_SHA .
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "develop"'

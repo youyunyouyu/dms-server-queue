@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+# 本地真实配置（含 Redis 凭据）不入库，只提交 config.example.yaml
+configs/config.yaml
+*.log
+bin/
+dist/
+.idea/
+.vscode/
+.DS_Store
+_bmad/
+_bmad-output/
+.claude/
+.screenshots/
+.agents/
+agent/

@@ -1,0 +1,42 @@
+services:
+  queue-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: dms-server-queue:local
+    container_name: dms-server-queue-worker
+    command: ["worker"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    init: true
+    stop_grace_period: 35s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  asynqmon:
+    image: ${ASYNQMON_IMAGE:-hibiken/asynqmon:latest}
+    container_name: dms-server-queue-monitor
+    restart: unless-stopped
+    command:
+      - --redis-addr=${REDIS_ADDR:-host.docker.internal:6379}
+      - --redis-db=${REDIS_DB:-5}
+      - --redis-password=${REDIS_PASSWORD:-}
+      - --port=8080
+      - --read-only
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:8091:8080"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
