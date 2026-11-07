@@ -57,7 +57,7 @@ services:
       args:
         ASYNQMON_BASE_IMAGE: ${ASYNQMON_IMAGE:-hibiken/asynqmon:0.7.2}
     image: dms-queue-asynqmon:${DMS_QUEUE_IMAGE_TAG:?DMS_QUEUE_IMAGE_TAG must be set}
-    container_name: dms-server-queue-monitor
+    container_name: dms-server-queue-asynqmon
     restart: unless-stopped
     command:
       # 0.7.2 只支持 addr/db/password，不识别 ACL username，传该参数会导致启动失败。
@@ -67,8 +67,9 @@ services:
       - --port=8080
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    ports:
-      - "127.0.0.1:8091:8080"
+    # 不发布宿主机端口，只在 Compose 内部网络暴露，统一由 asynqmon-proxy 访问。
+    expose:
+      - "8080"
     healthcheck:
       # 探针只验证 Web UI 端口可连接，不反映 Redis 连通性。
       test: ["CMD", "/healthcheck"]
@@ -76,6 +77,53 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  asynqmon-proxy:
+    # Asynqmon 的唯一入口：固定版本的非 root Nginx，全部路径启用 Basic Auth。
+    image: nginxinc/nginx-unprivileged:1.27.3-alpine
+    container_name: dms-server-queue-monitor-proxy
+    # 凭据缺失属于部署错误；修复后需 force-recreate 才能替换错误的目录挂载。
+    restart: unless-stopped
+    depends_on:
+      asynqmon:
+        # 等 Asynqmon 的 Web UI 端口就绪后再启动，减少启动期的 502。
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ ! -f /etc/nginx/htpasswd ] || [ ! -s /etc/nginx/htpasswd ] || [ ! -r /etc/nginx/htpasswd ]; then
+          echo "asynqmon-proxy: Basic Auth 凭据文件缺失、为空或容器用户不可读，拒绝启动（请先运行 scripts/gen-monitor-auth.ps1）。" >&2
+          exit 1
+        fi
+        exec /docker-entrypoint.sh nginx -g 'daemon off;'
+    ports:
+      # 默认只绑定宿主机回环；内网/VPN 场景用 DMS_QUEUE_MONITOR_BIND 改为指定地址。
+      - "${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}:8080"
+    volumes:
+      - ./deployments/docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      # create_host_path: false 表示不由 Compose 主动创建；部分 Docker 实现仍会建空目录或空文件，
+      # 因此 entrypoint 还会校验目标必须是普通、非空且容器用户可读的文件。
+      - type: bind
+        source: ${DMS_QUEUE_MONITOR_AUTH_FILE:-./deployments/docker/nginx/htpasswd}
+        target: /etc/nginx/htpasswd
+        read_only: true
+        bind:
+          create_host_path: false
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      # 只验证反代端口可连接；上游不可用时表现为 502，由 nginx error log 记录。
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     logging:
       driver: json-file
       options:

@@ -8,6 +8,7 @@ Company-wide asynchronous task platform starter built with Go 1.27, Redis and As
 - Asynq v0.26.0
 - Redis (reuse existing instance)
 - Asynqmon 0.7.2 (internal dashboard, retry/delete enabled)
+- Nginx (`nginxinc/nginx-unprivileged:1.27.3-alpine`) as the authenticated Asynqmon reverse proxy
 - Docker Compose
 
 ## Before first use
@@ -69,7 +70,29 @@ external and is never started by this Compose file.
    # then match them manually with configs/config.yaml.
    ```
 
-3. Build and start with the current commit SHA as the image tag:
+3. Generate the dashboard Basic Auth credentials. This writes
+   `deployments/docker/nginx/htpasswd` by default, or the path in
+   `DMS_QUEUE_MONITOR_AUTH_FILE` (relative paths are resolved from the repository
+   root). Output is bcrypt, ASCII, LF, no BOM; the file is git-ignored (custom
+   paths must be ignored separately) and must never be committed. The PowerShell
+   script requires a printable ASCII password because it stages the password as
+   ASCII on Windows; non-ASCII characters would be replaced and break the hash:
+
+   ```powershell
+   ./scripts/gen-monitor-auth.ps1
+   # or:
+   make monitor-auth
+   ```
+
+   Credential failures have two paths: (a) Compose/container creation fails on
+   the bind mount, with no container and no container logs; or (b) the container
+   is created but `asynqmon-proxy` exits with code 1 because the mounted path is
+   missing, a directory, empty, or unreadable by uid 101. In case (b),
+   `docker compose up -d --wait` returns non-zero; plain `up -d` may return 0,
+   so check `docker compose ps -a` and `docker compose logs asynqmon-proxy`.
+   Never start the dashboard without authentication.
+
+4. Build and start with the current commit SHA as the image tag:
 
    ```bash
    export DMS_QUEUE_IMAGE_TAG=$(git rev-parse HEAD)
@@ -86,23 +109,33 @@ external and is never started by this Compose file.
    If `DMS_QUEUE_IMAGE_TAG` is missing or empty, Compose refuses to start instead
    of falling back to `latest` or `local`.
 
-4. Verify:
+5. Verify:
 
    ```bash
-   docker compose ps
-   docker compose exec queue-gateway id -u   # non-zero
-   docker compose exec queue-worker id -u    # non-zero
+   docker compose ps                                  # four containers healthy
+   docker compose exec queue-gateway id -u            # non-zero
+   docker compose exec queue-worker id -u             # non-zero
+   docker compose exec asynqmon-proxy id -u           # non-zero (uid 101)
+   docker port dms-server-queue-asynqmon              # no output: no host port
    docker compose run --rm queue-worker enqueue-ping
+   curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8091/            # 401
+   curl -s -o /dev/null -w "%{http_code}\n" -u <user>:<pass> http://127.0.0.1:8091/  # 200
    ```
 
-All three containers should report `healthy`. Asynqmon is reachable only on
-host loopback `127.0.0.1:8091`; use an SSH tunnel for remote access:
+All four containers should report `healthy`. Asynqmon no longer publishes a
+host port; the authenticated proxy is the only entry point. With the default
+`DMS_QUEUE_MONITOR_BIND=127.0.0.1:8091` it is loopback-only, so remote access
+still uses an SSH tunnel:
 
 ```bash
 ssh -L 8091:127.0.0.1:8091 user@YOUR_ECS_HOST
 ```
 
-Open `http://127.0.0.1:8091`.
+Open `http://127.0.0.1:8091` and enter the Basic Auth credentials. For
+internal/VPN access, set `DMS_QUEUE_MONITOR_BIND` to a private `IP:PORT`
+(e.g. `10.0.0.5:8091`) and restrict the source range at the firewall. A bare
+port such as `8091` binds `0.0.0.0:8091` (all interfaces); Compose cannot
+detect or prevent that form, so always specify `IP:PORT` explicitly.
 
 ## Ports, network and mounts
 
@@ -110,8 +143,20 @@ Open `http://127.0.0.1:8091`.
 |---|---|---|
 | `queue-gateway` | none | Health endpoints are container-local only; the delivery API is a later stage. |
 | `queue-worker` | none | No inbound network required. |
-| `asynqmon` | `127.0.0.1:8091` | Bound to loopback; no public exposure. |
+| `asynqmon` | none | Only `expose: 8080` on the Compose network; reachable exclusively through the proxy. |
+| `asynqmon-proxy` | `${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}` | Sole dashboard entry point. Defaults to loopback; set a private/VPN address to allow internal access. Basic Auth is required on every path. |
 
+- `deployments/docker/nginx/default.conf` and the generated `htpasswd` are
+  mounted read-only into `asynqmon-proxy` (`/etc/nginx/conf.d/default.conf` and
+  `/etc/nginx/htpasswd`). The credentials file is generated on the host (honoring
+  `DMS_QUEUE_MONITOR_AUTH_FILE`), git-ignored, and never enters the image or
+  build context. It must be readable by container uid 101: use mode `0644`,
+  not `0600`.
+- The proxy resolves `asynqmon:8080` at request time through Docker's embedded
+  DNS (`resolver 127.0.0.11 valid=10s`) with a variable `proxy_pass`, so an
+  Asynqmon container recreation with a new IP recovers within about 10s. If 502
+  persists, verify the `asynqmon` container is running, then
+  `docker compose restart asynqmon-proxy` to clear the DNS cache.
 - `configs/config.yaml` is bind-mounted read-only at `/app/configs/config.yaml`
   in gateway and worker. The path is relative to the process working directory
   `/app`, matching `config.DefaultPath`.
@@ -120,6 +165,9 @@ Open `http://127.0.0.1:8091`.
   binds to `127.0.0.1`, the containers cannot connect; adjust Redis bind/firewall
   narrowly or intentionally choose host networking. Do not expose port 6379
   publicly.
+- No public port is added. `DMS_QUEUE_MONITOR_BIND` must be `IP:PORT`; a bare
+  port such as `8091` is interpreted as `0.0.0.0:8091` and is not rejected by
+  Compose.
 
 ## Health checks
 
@@ -132,8 +180,11 @@ Open `http://127.0.0.1:8091`.
 - **asynqmon**: the pinned upstream image is `FROM scratch` and has no shell or
   curl, and its `--help` exits non-zero. Compose builds a thin image on top of
   `hibiken/asynqmon:0.7.2` with a static TCP probe that checks the Web UI port.
-  The probe does not verify Redis; confirm data availability by opening
-  `http://127.0.0.1:8091`.
+  The probe does not verify Redis; confirm data availability by opening the
+  authenticated dashboard.
+- **asynqmon-proxy**: busybox `nc -z 127.0.0.1 8080` checks the proxy listener
+  only. When `asynqmon` is not ready, requests return 502 and the cause is
+  recorded in the nginx error log; the proxy container can still be healthy.
 
 ## Redis connectivity
 
@@ -198,20 +249,39 @@ protocol, drain or migrate queued tasks before rolling back; see
 `docs/architecture.md` §5. Configuration changes are also not reverted by the
 image rollback, so restore the matching `configs/config.yaml` separately.
 
+The proxy config and `htpasswd` are host-side files, not part of the immutable
+image. Rolling back to a release without the proxy re-exposes Asynqmon only on
+loopback; remove `asynqmon-proxy` from the Compose file or restore the previous
+file together with the matching `DMS_QUEUE_MONITOR_BIND`. The credentials file
+can stay on the host and is never versioned.
+
 ## Security
 
-- Keep `configs/config.yaml` and `.env` out of Git and out of the build context.
+- Keep `configs/config.yaml`, `.env` and `deployments/docker/nginx/htpasswd` out
+  of Git and out of the build context.
 - Restrict Redis network access and use ACL/password authentication.
-- Asynqmon is loopback-bound. The `--read-only` flag was removed so dead tasks
-  can be retried or deleted (story 1.3); dashboard authentication will be
-  delivered in story 1.3, so restrict access by network until then.
+- Asynqmon publishes no host port. The only entry point is `asynqmon-proxy`,
+  which requires Basic Auth on every path. The default bind is loopback; for
+  internal/VPN access set `DMS_QUEUE_MONITOR_BIND` to a private `IP:PORT` and
+  restrict the source range at the firewall.
+- Basic Auth is transported over plain HTTP in the current scope. Keep the
+  dashboard on loopback/VPN, or terminate TLS at an upstream gateway; do not
+  expose it directly to the public internet.
+- Rotate credentials by running `./scripts/gen-monitor-auth.ps1 -Force` again
+  and recreating `asynqmon-proxy`
+  (`docker compose up -d --force-recreate asynqmon-proxy`). Never commit the
+  generated `htpasswd` file.
+- Retry/delete are enabled and change queue state. Write operations should be
+  limited to authorized operators; Basic Auth provides authentication only, not
+  per-user audit or authorization roles.
 - `hibiken/asynqmon:0.7.2` supports only `--redis-addr`, `--redis-password` and
   `--redis-db`; Redis ACL username setups need `--redis-url` or a newer image.
-- Keep Asynqmon behind SSH/VPN or an authenticated reverse proxy.
-- Pin Asynqmon to `0.7.2`; do not use `latest`.
+- Pin both `hibiken/asynqmon:0.7.2` and
+  `nginxinc/nginx-unprivileged:1.27.3-alpine`; do not use `latest`.
 
 ## Scope
 
-This starter includes the worker, the health-only gateway and the `enqueue-ping`
-CLI command. Delivery API authentication/rate limiting, business task handlers,
-durable idempotency, metrics and automated deployment are future stages.
+This starter includes the worker, the health-only gateway, the `enqueue-ping`
+CLI command and the Basic Auth protected Asynqmon dashboard. Delivery API
+authentication/rate limiting, business task handlers, durable idempotency,
+metrics and automated deployment are future stages.

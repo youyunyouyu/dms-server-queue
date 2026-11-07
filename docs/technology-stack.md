@@ -12,12 +12,15 @@
 | HTTP | Gin | 任务投递 API | 已确定 |
 | Queue | Asynq | Redis 异步任务、重试、延迟任务 | 已确定 |
 | Admin UI | Asynqmon | 队列运维管理 | 已确定 |
+| Admin Proxy | Nginx (`nginxinc/nginx-unprivileged`) | Asynqmon 的 Basic Auth 反向代理 | 已确定（AD-13 允许） |
 | Storage/Broker | 现有 Redis | Asynq 后端 | 已确定 |
 | Deployment | Docker Compose | 部署与进程编排 | 已确定 |
 | CI/CD | GitLab CI | 检查、测试、构建 | 已确定 |
 | Architecture | Hexagonal | 业务与技术解耦 | 已确定 |
 
 Go 版本必须以仓库 `go.mod`、Docker 构建镜像和 CI 镜像三者一致为准。若 Go 1.27 在目标构建环境不可用，应先确认可用版本并统一调整，不得让本地、CI 和生产构建版本漂移。
+
+Asynqmon 反代固定使用 `nginxinc/nginx-unprivileged:1.27.3-alpine`，以非 root（uid 101）运行，监听容器内 8080。Asynqmon 不发布宿主机端口，只通过该反代访问；所有路径启用 Basic Auth，凭据为宿主机生成并以只读方式挂载的 htpasswd，镜像与仓库中不保存账号。反代默认仅绑定宿主机 `127.0.0.1:8091`，内网/VPN 场景通过 `DMS_QUEUE_MONITOR_BIND=IP:PORT` 调整；裸端口会绑定所有网卡，Compose 无法阻止。
 
 ## 2. 默认依赖建议
 

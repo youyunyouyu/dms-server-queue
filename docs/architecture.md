@@ -3,7 +3,7 @@
 - 文档状态：初始架构基线
 - 项目：`dms-server-queue`
 - 架构风格：六边形架构（Ports & Adapters）
-- 核心组件：Go、Gin、Asynq、Redis、Asynqmon
+- 核心组件：Go、Gin、Asynq、Redis、Asynqmon、Nginx 反代
 
 ## 1. 项目定位
 
@@ -38,6 +38,8 @@ flowchart LR
     WORKER --> HANDLER["Task Handler Adapter"]
     HANDLER --> USECASE["Application / Domain Logic"]
     MON["Asynqmon"] -. "monitor" .-> REDIS
+    PROXY["asynqmon-proxy<br/>Nginx + Basic Auth"] -->|"HTTP 8080"| MON
+    OPS["运维人员<br/>内网 / VPN"] -->|"HTTP Basic Auth"| PROXY
 ```
 
 说明：
@@ -47,6 +49,7 @@ flowchart LR
 - Asynq 负责任务存储、调度和分发。
 - Worker 负责消费任务并调用应用用例。
 - Asynqmon 用于运维人员观察队列和任务状态；其访问必须受网络和认证保护。
+- Asynqmon 不发布宿主机端口，只通过 `asynqmon-proxy`（固定版本的非 root Nginx，全部路径 Basic Auth）访问；反代默认绑定宿主机 `127.0.0.1:8091`，内网/VPN 场景用 `DMS_QUEUE_MONITOR_BIND=IP:PORT` 调整，凭据为宿主机 htpasswd 只读挂载。
 - Redis 复用现有实例，但应使用独立 Redis DB（若部署环境允许）或独立 key prefix/namespace，并确认 Asynq 的隔离配置，避免与其他业务键冲突。
 
 ## 3. 六边形架构与依赖方向
@@ -147,6 +150,8 @@ dms-server-queue/
 │   └── config.example.yaml
 ├── deployments/
 │   └── docker/
+│       ├── asynqmon/
+│       └── nginx/
 ├── docs/
 ├── scripts/
 ├── test/
@@ -171,6 +176,7 @@ dms-server-queue/
 - `internal/observability`：日志、指标和追踪装配。
 - `cmd`：可执行程序入口。
 - `test`：跨包集成测试和测试辅助代码。
+- `deployments/docker/nginx`：Asynqmon 反代配置；htpasswd 由宿主机生成，不入库。
 
 若后续将 Gateway 和 Worker 拆成独立进程，可以增加 `cmd/gateway`、`cmd/worker`，但应先确认确有独立发布、扩缩容或故障隔离需求。
 
@@ -293,6 +299,10 @@ API 的路径、认证方式、签名算法、错误码和限流阈值属于接�
 - 生产环境应评估 Redis 持久化、内存淘汰策略、可用性和备份。
 - Gateway、Worker 和 Asynqmon 的网络暴露范围应分别控制。
 - Asynqmon 不应默认公开暴露在公网。
+- Asynqmon 容器不发布宿主机端口，只 `expose: 8080`；唯一入口是 `asynqmon-proxy`（`nginxinc/nginx-unprivileged:1.27.3-alpine`，uid 101，非 root），全部路径启用 Basic Auth。
+- 反代默认绑定 `127.0.0.1:8091`，通过 `DMS_QUEUE_MONITOR_BIND=IP:PORT` 调整；裸端口会绑定所有网卡，Compose 无法校验该格式。
+- htpasswd 由宿主机脚本生成并以只读方式挂载到 `/etc/nginx/htpasswd`，文件需对 uid 101 可读（建议 `0644`），不得入库或进入镜像；凭据缺失、为空或不可读时反代 entrypoint 退出 1。
+- 反代通过 Docker 内嵌 DNS `127.0.0.11` 在请求时解析 `asynqmon:8080`（`valid=10s`），Asynqmon 重建换 IP 后可自动恢复；持续 502 时先确认上游运行，再重启反代。
 - Gateway 与 Worker 可以先运行在同一部署环境；若后续负载不同，再独立扩缩容。
 
 ## 9. 可观测性
