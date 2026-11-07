@@ -122,6 +122,15 @@ external and is never started by this Compose file.
    curl -s -o /dev/null -w "%{http_code}\n" -u <user>:<pass> http://127.0.0.1:8091/  # 200
    ```
 
+6. Baseline acceptance (staging): the one-shot suite re-checks container
+   health, non-root users, image tag traceability, the ping round trip, log
+   fields, health probes, dashboard auth and graceful shutdown, printing
+   `[PASS]/[FAIL]/[SKIP]` evidence (exit non-zero on any failure):
+
+   ```bash
+   DMS_QUEUE_MONITOR_USER=<user> DMS_QUEUE_MONITOR_PASSWORD=<pass> bash scripts/verify-baseline
+   ```
+
 All four containers should report `healthy`. Asynqmon no longer publishes a
 host port; the authenticated proxy is the only entry point. With the default
 `DMS_QUEUE_MONITOR_BIND=127.0.0.1:8091` it is loopback-only, so remote access

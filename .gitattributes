@@ -1,0 +1,3 @@
+# 仓库使用 core.autocrlf=true（Windows 工作区），但 Linux 上执行的 bash 脚本
+# 必须保持 LF，否则会因 $'\r' 导致 shebang/语法错误。
+scripts/verify-baseline text eol=lf

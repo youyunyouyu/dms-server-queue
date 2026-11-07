@@ -12,3 +12,8 @@ monitor-auth:
 # 用当前 commit SHA 作为镜像 tag，再构建并启动四容器（含反代）。
 compose-up:
 	@DMS_QUEUE_IMAGE_TAG=$$(git rev-parse HEAD) docker compose up -d --build
+
+# 端到端验收套件（故事 1.9）：四容器健康、ping 往返、日志字段、健康探针、优雅关闭与依赖方向。
+# 认证检查需先传入监控账号：DMS_QUEUE_MONITOR_USER=<u> DMS_QUEUE_MONITOR_PASSWORD=<p> make verify-baseline
+verify-baseline:
+	@bash scripts/verify-baseline

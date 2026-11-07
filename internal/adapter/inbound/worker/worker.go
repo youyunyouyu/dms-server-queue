@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/hibiken/asynq"
@@ -13,12 +14,21 @@ import (
 	"dms-server-queue/internal/domain/task"
 )
 
+// taskServer 抽象 Asynq Server 的最小生命周期能力，便于单测验证关闭序列。
+type taskServer interface {
+	Start(handler asynq.Handler) error
+	Shutdown()
+}
+
 // Worker 是 Asynq 消费入口适配器，负责解信封、按注册表分发并输出基线日志。
 type Worker struct {
-	server      *asynq.Server
-	logger      port.Logger
-	registry    *task.Registry
-	concurrency int
+	server          taskServer
+	logger          port.Logger
+	registry        *task.Registry
+	concurrency     int
+	shutdownTimeout time.Duration
+	// inFlight 记录当前正在处理的任务数，用于关闭时输出「等待 N 个任务」。
+	inFlight atomic.Int64
 }
 
 // New 创建 Worker；Asynq 日志由外部桥接后传入。
@@ -30,10 +40,11 @@ func New(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, regist
 		Logger:          asynqLogger,
 	})
 	return &Worker{
-		server:      server,
-		logger:      logger,
-		registry:    registry,
-		concurrency: cfg.Concurrency,
+		server:          server,
+		logger:          logger,
+		registry:        registry,
+		concurrency:     cfg.Concurrency,
+		shutdownTimeout: cfg.ShutdownTimeout,
 	}
 }
 
@@ -46,8 +57,29 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.logger.Info("worker started", port.F("concurrency", w.concurrency))
 
 	<-ctx.Done()
-	w.logger.Info("worker stopping")
+
+	// 第一阶段：停止从队列拉取新任务。
+	w.logger.Info("worker shutting down: stop accepting new tasks")
+
+	// 第二阶段：记录收到信号时的在途任务数，随后由 Asynq 在 ShutdownTimeout 内等待完成。
+	w.logger.Info("worker waiting for in-flight tasks",
+		port.F("in_flight", w.inFlight.Load()),
+		port.F("shutdown_timeout", w.shutdownTimeout.String()),
+	)
+
+	startedAt := time.Now()
 	w.server.Shutdown()
+
+	// 第三阶段：输出退出日志；若等待超时后仍有任务，额外告警但不改变关闭结果。
+	w.logger.Info("worker stopped",
+		port.F("elapsed_ms", time.Since(startedAt).Milliseconds()),
+	)
+	if remaining := w.inFlight.Load(); remaining > 0 {
+		w.logger.Warn("worker stopped with tasks still running",
+			port.F("remaining", remaining),
+			port.F("shutdown_timeout", w.shutdownTimeout.String()),
+		)
+	}
 	return nil
 }
 
@@ -62,6 +94,9 @@ func (w *Worker) buildMux() *asynq.ServeMux {
 
 // handle 统一处理信封、日志与分发，任务业务逻辑不直接接触 Asynq 类型。
 func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
+	w.inFlight.Add(1)
+	defer w.inFlight.Add(-1)
+
 	taskID, _ := asynq.GetTaskID(ctx)
 	queue, _ := asynq.GetQueueName(ctx)
 	retryCount, _ := asynq.GetRetryCount(ctx)
