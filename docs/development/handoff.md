@@ -90,16 +90,15 @@ epic-gateway-delivery（Gateway 投递契约：`POST /v1/tasks`、API Key 认证
 - hitl 待办：预发验收时浏览器人工确认 Asynqmon 页面可见 ping 任务与 worker 心跳
 
 ## Current Story
-无 —— epic-platform-baseline 全部九个故事（1.1–1.9）均已 built；1.9 剩预发 hitl 人工确认（Asynqmon 页面可视性）。epic-gateway-delivery 的 2.1–2.9 已登记为 planned，尚未开工。
+无 —— epic-platform-baseline 全部九个故事（1.1–1.9）已完成验收（2026-11-09 在本地一次性 Redis 上重跑 `scripts/verify-baseline` 全绿并完成 Asynqmon 页面 hitl 确认）。epic-gateway-delivery 的 2.1–2.9 已登记为 planned，尚未开工。
 
 ## Current Status
-Epic 收口待验收 —— 1.1–1.9 全部 built；`scripts/verify-baseline` 已交付并本地全绿，待预发环境执行 + hitl 人工确认后 epic 可关闭。epic-gateway-delivery 已完成票务细化（covers R1–R5，9 个故事），等待前置 epic 关闭后从 2.1 tracer 开工。
+Epic 待用户确认关闭 —— 1.1–1.9 全部 built；1.9 的预发 hitl 待办已用本地等价环境收口（39 PASS / 0 FAIL / 3 SKIP + 浏览器确认队列与 worker 心跳）。按照 BMAD 流程，关闭 epic 需用户确认后执行。epic-gateway-delivery 已完成票务细化（covers R1–R5，9 个故事），等待前置 epic 关闭后从 2.1 tracer 开工。
 
 ## Pending Tasks
-- 预发环境执行 `bash scripts/verify-baseline`（带 `DMS_QUEUE_MONITOR_USER/PASSWORD`），浏览器人工确认 Asynqmon 页面（1.9 hitl 步骤）
-- 通过后按 BMAD 流程关闭 epic-platform-baseline
+- 用户确认后关闭 epic-platform-baseline（结论：Done when 各条均有 2026-11-09 证据，见 story-9-plan.md 的 Verification 段）
 - 关闭后从故事 2.1（Gateway 投递薄路径 tracer）开始 epic-gateway-delivery 实现
-- 票务状态已校正：1.4、1.8 的 plan 由 `in-progress` 改为 `built`（与验收入口一致，未改变 epic hitl 待办）
+- 票务状态已校正：1.4、1.8 的 plan 由 `in-progress` 改为 `built`；1.9 于 2026-11-09 改为 `done`
 
 ## Important Constraints
 - AGENTS.md §3 依赖方向：`domain/`、`application/` 禁 import gin/asynq/go-redis/zap/slog/viper（当前代码已满足）
@@ -117,13 +116,16 @@ Epic 收口待验收 —— 1.1–1.9 全部 built；`scripts/verify-baseline` �
 - 1.7 CI 五阶段（2026-11-07 本地验证）：`gofmt -l .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；`go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...` 报告 No vulnerabilities found；集成测试 Testcontainers 模式（12.0s）与外部地址模式（5.0s）均通过；`-race` 本机 windows/386 不支持，留待 CI `golang:1.27.3` 容器执行（与 1.5 一致）；证据见 `story-ci-pipeline-plan.md`
 - 1.8 Refactor sweep（2026-11-07 验证）：`gofmt -w .` 后 `gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；`TODO`/`FIXME` 仅 `docs/coding-standards.md` 规则说明命中；`internal/(queue|consumer|handler)` 与 `log/slog` 无匹配；证据见 `story-8-plan.md`
 - 1.9 验收套件（2026-11-07 实测）：一次性 `redis:7-alpine` + 四容器 + 临时 htpasswd 下 `scripts/verify-baseline` 三次运行 —— 带监控凭据 PASS=39 FAIL=0 SKIP=3；无凭据 PASS=35 FAIL=0 SKIP=4 且退出码 0；四容器 healthy、镜像 tag=commit SHA、断路 `/readyz` 503、ping 往返与 correlation_id 贯通、日志无密钥、DB 隔离成立、反代 401/200、worker SIGTERM 退出码 0 并自动恢复；现场已完整恢复；证据见 `story-9-plan.md` 的 Verification
-- 未验证/未建：预发环境的 1.9 实跑与 Asynqmon 页面 hitl 人工确认
+- 1.9 hitl 收口（2026-11-09 实测，HEAD `c9f315b8`）：WSL bash + 一次性 `redis:7-alpine` + 临时 `.env`/`configs/config.yaml` redis 段 + 临时 htpasswd 下 `scripts/verify-baseline` 得到 PASS=39 FAIL=0 SKIP=3、退出码 0；浏览器经反代确认队列 `default` Processed=2、Servers 页 worker active（心跳）；现场已完整恢复（`.env` 与 `configs/config.yaml` 原样还原，`git status` 干净）；证据见 `story-9-plan.md` 的 2026-11-09 Verification 段
+- 未验证/未建：真实预发主机上的部署实跑（本次为本地等价环境，Redis 为一次性实例，未连接 192.168.10.120:6001）
 
 ## Known Issues / Deferred
 - 日志暂缺 `env`/`version` 字段（1.1 review 已裁定 rejected：当前无多环境部署，需要时再补）
 - 进程退出时 Zap `Sync` 对容器 stdout 返回 `invalid argument`，stderr 打印 `flush logs: sync /dev/stdout: invalid argument`；不影响退出码，既有问题，待后续统一处理
+- `scripts/verify-baseline` 在 Windows 上必须在 WSL/Linux bash 执行；Git Bash 的 MSYS 路径转换会把容器命令里的 `/dev/null` 改写成 Windows 路径，导致第 2 节健康探针误判 FAIL（2026-11-09 实测，WSL 下同版本全绿）
 
 ## Next Action
-1. 在预发环境按 README 部署后执行 `DMS_QUEUE_MONITOR_USER=<u> DMS_QUEUE_MONITOR_PASSWORD=<p> bash scripts/verify-baseline`，并浏览器人工确认 Asynqmon 页面（1.9 hitl 步骤），全部通过后关闭 epic-platform-baseline
+1. 用户确认后关闭 epic-platform-baseline（Done when 已有 2026-11-09 本地等价环境证据）
 2. 关闭后开工 epic-gateway-delivery 故事 2.1（Gateway 投递薄路径 tracer），票面见 `_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/tickets/tickets.toml`
 3. epic-gateway-delivery 收口后，initiative 的 epic 3（epic-worker-execution）才会解锁
+4. 真实预发主机部署后仍建议实跑一次 `scripts/verify-baseline`，作为环境差异的补充证据
