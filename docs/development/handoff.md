@@ -1,6 +1,6 @@
 # Development Handoff
 
-> 最后更新：2026-11-07。依据仓库实际代码、BMAD 票务状态（八张 plan 票均 built，1.1–1.8）与 ADR 0001 更新，已替换原示例内容。
+> 最后更新：2026-11-09。依据仓库实际代码与 BMAD 票务状态更新：epic-platform-baseline 九张 plan 票均 built；epic-gateway-delivery 已细化为 9 个故事（planned，尚未开工）。
 >
 > 效率约定见 `docs/development/agent-efficiency.md`，本文件不重复。
 
@@ -21,6 +21,15 @@ epic-platform-baseline（平台基线：六边形骨架与端到端贯通）
 - 票务目录：`_bmad-output/initiative-queue-platform/tickets/epic-platform-baseline/`
 - 当前 tickets.toml：`_bmad-output/initiative-queue-platform/tickets/epic-platform-baseline/tickets/tickets.toml`（故事 1–9 票面；另有 initiative 级 `_bmad-output/initiative-queue-platform/tickets/tickets.toml`）
 - 排序决策（2026-11-07）：tracer（1.1）→ 1.2/1.3（部署与 Asynqmon 反代）→ 1.4/1.5（应用层，可并行）→ 1.6/1.7（集成测试与 CI 串行收口）
+
+## Planned Epic
+epic-gateway-delivery（Gateway 投递契约：`POST /v1/tasks`、API Key 认证、限流、幂等、错误码）
+- epic 票面：`_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/epic-gateway-delivery.md`（refined，covers R1–R5）
+- 当前 tickets.toml：`_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/tickets/tickets.toml`（故事 2.1–2.9，全部 planned）
+- 前置：initiative 声明整 epic 依赖 epic-platform-baseline（待其预发 hitl 后关闭）
+- 排序决策（2026-11-09）：2.1 tracer（Gin 接管路由 + 认证 + 用例/端口 + `system:ping` 202）→ 2.2 校验与错误契约 → 2.3 认证失败语义 → 2.4 限流 → 2.5 幂等（2.2–2.5 共用路由/中间件与用例，按序一个 lane）→ 2.6 真实 Redis 集成测试 → 2.7 契约文档与配置示例 → 2.8 Refactor sweep → 2.9 端到端验收套件（hitl，预发）
+- 规划期决策：认证配置落 `configs/config.yaml` 的 `gateway.auth.producers[]`（`id`/`key_sha256`/`active`，不热更新）；请求体冻结 `schedule_in_seconds`/`max_retry`（优先级 请求 > 注册表 > 全局 5）；幂等重复投递返回 202 + 首次完全相同的响应体；Gin 接管 gateway 并迁移 `/healthz` `/readyz`；限流默认 rps=100/burst=rps，幂等 TTL 5m、key 前缀 `dmsq:idem:`
+- 契约文档将版本化到 `docs/api-contract.md`（故事 2.7）；`_bmad-output/` 被 gitignore，不可作为跨服务契约的唯一载体
 
 ## Completed Stories（均为 2026-11-07，BMAD 状态 built）
 
@@ -81,14 +90,16 @@ epic-platform-baseline（平台基线：六边形骨架与端到端贯通）
 - hitl 待办：预发验收时浏览器人工确认 Asynqmon 页面可见 ping 任务与 worker 心跳
 
 ## Current Story
-无 —— epic-platform-baseline 全部九个故事（1.1–1.9）均已 built；1.9 剩预发 hitl 人工确认（Asynqmon 页面可视性）。
+无 —— epic-platform-baseline 全部九个故事（1.1–1.9）均已 built；1.9 剩预发 hitl 人工确认（Asynqmon 页面可视性）。epic-gateway-delivery 的 2.1–2.9 已登记为 planned，尚未开工。
 
 ## Current Status
-Epic 收口待验收 —— 1.1–1.9 全部 built；`scripts/verify-baseline` 已交付并本地全绿，待预发环境执行 + hitl 人工确认后 epic 可关闭。
+Epic 收口待验收 —— 1.1–1.9 全部 built；`scripts/verify-baseline` 已交付并本地全绿，待预发环境执行 + hitl 人工确认后 epic 可关闭。epic-gateway-delivery 已完成票务细化（covers R1–R5，9 个故事），等待前置 epic 关闭后从 2.1 tracer 开工。
 
 ## Pending Tasks
 - 预发环境执行 `bash scripts/verify-baseline`（带 `DMS_QUEUE_MONITOR_USER/PASSWORD`），浏览器人工确认 Asynqmon 页面（1.9 hitl 步骤）
-- 通过后按 BMAD 流程关闭 epic-platform-baseline，规划下一 epic（任务投递 API 等业务能力）
+- 通过后按 BMAD 流程关闭 epic-platform-baseline
+- 关闭后从故事 2.1（Gateway 投递薄路径 tracer）开始 epic-gateway-delivery 实现
+- 票务状态已校正：1.4、1.8 的 plan 由 `in-progress` 改为 `built`（与验收入口一致，未改变 epic hitl 待办）
 
 ## Important Constraints
 - AGENTS.md §3 依赖方向：`domain/`、`application/` 禁 import gin/asynq/go-redis/zap/slog/viper（当前代码已满足）
@@ -114,4 +125,5 @@ Epic 收口待验收 —— 1.1–1.9 全部 built；`scripts/verify-baseline` �
 
 ## Next Action
 1. 在预发环境按 README 部署后执行 `DMS_QUEUE_MONITOR_USER=<u> DMS_QUEUE_MONITOR_PASSWORD=<p> bash scripts/verify-baseline`，并浏览器人工确认 Asynqmon 页面（1.9 hitl 步骤），全部通过后关闭 epic-platform-baseline
-2. 规划下一 epic（Gateway 任务投递 API 等业务能力，见 `_bmad-output/initiative-queue-platform/` 票务）
+2. 关闭后开工 epic-gateway-delivery 故事 2.1（Gateway 投递薄路径 tracer），票面见 `_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/tickets/tickets.toml`
+3. epic-gateway-delivery 收口后，initiative 的 epic 3（epic-worker-execution）才会解锁
