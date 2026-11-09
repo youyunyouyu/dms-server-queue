@@ -1,6 +1,9 @@
 worker:
 	go run ./cmd/dms-queue worker
 
+gateway:
+	go run ./cmd/dms-queue gateway
+
 enqueue-ping:
 	go run ./cmd/dms-queue enqueue-ping
 
