@@ -21,29 +21,42 @@ type taskServer interface {
 	Shutdown()
 }
 
+// defaultHistoryTimeout 是成功终态写入历史的独立超时；与 config 的 write_timeout 默认值一致。
+const defaultHistoryTimeout = 2 * time.Second
+
 // Worker 是 Asynq 消费入口适配器，负责解信封、按注册表分发、错误分类（Permanent→SkipRetry）并输出基线日志。
 type Worker struct {
 	server          taskServer
 	logger          port.Logger
 	registry        *task.Registry
-	concurrency     int
+	history         port.TaskHistory // 任务历史旁路；nil 表示未配置 MySQL，跳过写入
+	historyTimeout  time.Duration
+	concurrency     int //并发数量
 	shutdownTimeout time.Duration
 	// inFlight 记录当前正在处理的任务数，用于关闭时输出「等待 N 个任务」。
 	inFlight atomic.Int64
 }
 
 // New 创建 Worker；Asynq 日志由外部桥接后传入。
-func New(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, registry *task.Registry) *Worker {
+// history 为 nil 时禁用任务历史写入（mysql 配置缺失或适配器打开失败），不影响任务执行。
+// 历史写入超时取 mysql.write_timeout，未配置（或历史禁用）时回落到 2s 兜底。
+func New(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, registry *task.Registry, history port.TaskHistory) *Worker {
 	server := asynq.NewServer(cfg.Redis, asynq.Config{
 		Concurrency:     cfg.Concurrency,
 		Queues:          cfg.Queues,
 		ShutdownTimeout: cfg.ShutdownTimeout,
 		Logger:          asynqLogger,
 	})
+	historyTimeout := cfg.MySQL.WriteTimeout
+	if historyTimeout <= 0 {
+		historyTimeout = defaultHistoryTimeout
+	}
 	return &Worker{
 		server:          server,
 		logger:          logger,
 		registry:        registry,
+		history:         history,
+		historyTimeout:  historyTimeout,
 		concurrency:     cfg.Concurrency,
 		shutdownTimeout: cfg.ShutdownTimeout,
 	}
@@ -203,7 +216,52 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 	}
 
 	w.logger.Info("task completed", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)))...)
+
+	// 成功终态写入历史属于旁路：失败只 WARN，任务仍返回 nil（Redis 侧继续按成功删除）。
+	retryCount, _ := asynq.GetRetryCount(ctx)
+	w.recordSuccess(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, envelope)
 	return nil
+}
+
+// recordSuccess 在任务成功后写入历史记录。
+// 使用 context.WithoutCancel 派生独立超时，避免任务因超时被取消后无法落库；
+// 任何错误只输出 WARN（含 task_id/task_type/queue），不改变任务结果。
+func (w *Worker) recordSuccess(ctx context.Context, taskID, taskType, queue string, retryCount int, startedAt time.Time, envelope task.Envelope) {
+	if w.history == nil {
+		return
+	}
+
+	timeout := w.historyTimeout
+	if timeout <= 0 {
+		timeout = defaultHistoryTimeout
+	}
+	historyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+
+	completedAt := time.Now()
+	record := port.TaskHistoryRecord{
+		TaskID:        taskID,
+		TaskType:      taskType,
+		Queue:         queue,
+		ProducerID:    envelope.ProducerID,
+		CorrelationID: envelope.CorrelationID,
+		RetryCount:    retryCount,
+		StartedAt:     startedAt,
+		CompletedAt:   completedAt,
+		DurationMS:    completedAt.Sub(startedAt).Milliseconds(),
+		Data:          envelope.Data,
+		DataTruncated: len(envelope.Data) > port.TaskHistoryMaxDataBytes,
+		Status:        port.TaskHistoryStatusSucceeded,
+	}
+
+	if err := w.history.Record(historyCtx, record); err != nil {
+		w.logger.Warn("task history write failed",
+			port.F("task_id", taskID),
+			port.F("task_type", taskType),
+			port.F("queue", queue),
+			port.F("error", err),
+		)
+	}
 }
 
 // decodeEnvelope 解析 Envelope；把 json.Unmarshal 的错误转为信封级错误（信封格式问题属 Permanent 范畴）。

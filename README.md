@@ -188,7 +188,7 @@ detect or prevent that form, so always specify `IP:PORT` explicitly.
 
 | Service | Host port | Notes |
 |---|---|---|
-| `queue-gateway` | none | Health probes and `/v1/tasks` are container-local; producers on the Compose network call `http://queue-gateway:8080/v1/tasks`. |
+| `queue-gateway` | `${DMS_QUEUE_GATEWAY_BIND:-127.0.0.1:8090}` | Container listens on `gateway.listen_addr` (`0.0.0.0:8080`); published to loopback by default so host processes can call `http://127.0.0.1:8090/v1/tasks`. Containers on the Compose network may still use `http://queue-gateway:8080`. |
 | `queue-worker` | none | No inbound network required. |
 | `asynqmon` | none | Only `expose: 8080` on the Compose network; reachable exclusively through the proxy. |
 | `asynqmon-proxy` | `${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}` | Sole dashboard entry point. Defaults to loopback; set a private/VPN address to allow internal access. Basic Auth is required on every path. |
@@ -264,7 +264,7 @@ redis:
   password: change-me
   db: 5                    # standalone Redis supports 0-15
 gateway:
-  listen_addr: 127.0.0.1:8080  # container-local listener
+  listen_addr: 0.0.0.0:8080    # required for Compose port publishing
   max_payload_bytes: 1048576   # request body limit; 413 above it
   rate_limit:
     rps: 100                   # per-producer token refill rate

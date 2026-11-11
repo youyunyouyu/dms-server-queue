@@ -66,6 +66,7 @@ type Config struct {
 	Gateway         GatewayConfig
 	Email           EmailConfig
 	HTTPOutbound    HTTPOutboundConfig
+	MySQL           MySQLConfig
 	Concurrency     int
 	Queues          map[string]int
 	DefaultQueue    string
@@ -103,6 +104,45 @@ const (
 	defaultHTTPOutboundSchemes = "http,https"
 	defaultOutboundIdempTTL    = 24 * time.Hour
 )
+
+// MySQLConfig 描述任务历史旁路库（queue_task_history）的连接与连接池配置。
+// Enabled 为 false 表示配置文件中没有 mysql 节：历史写入禁用，进程仍正常启动。
+// Password 属于敏感值，只从 configs/config.yaml 或 Secret 只读挂载读取，禁止进入日志。
+type MySQLConfig struct {
+	Enabled         bool
+	Host            string
+	Port            int
+	Database        string
+	Username        string
+	Password        string
+	MaxOpenConns    int
+	MaxIdleConns    int
+	ConnMaxLifetime time.Duration
+	WriteTimeout    time.Duration
+}
+
+// 任务历史库默认值：端口 3306、连接池 10/5、连接寿命 1h、单次写入超时 2s。
+const (
+	defaultMySQLPort            = 3306
+	defaultMySQLMaxOpenConns    = 10
+	defaultMySQLMaxIdleConns    = 5
+	defaultMySQLConnMaxLifetime = time.Hour
+	defaultMySQLWriteTimeout    = 2 * time.Second
+)
+
+// mysqlFileConfig 对应 configs/config.yaml 的 mysql 节。
+// 使用指针承载，用于区分「整节缺失」（禁用历史）与「节存在但字段缺失」（启动校验失败）。
+type mysqlFileConfig struct {
+	Host            string `yaml:"host"`
+	Port            int    `yaml:"port"`
+	Database        string `yaml:"database"`
+	Username        string `yaml:"username"`
+	Password        string `yaml:"password"`
+	MaxOpenConns    int    `yaml:"max_open_conns"`
+	MaxIdleConns    int    `yaml:"max_idle_conns"`
+	ConnMaxLifetime string `yaml:"conn_max_lifetime"`
+	WriteTimeout    string `yaml:"write_timeout"`
+}
 
 // fileConfig 与 configs/config.yaml 的结构一一对应，只负责承载原始值。
 type fileConfig struct {
@@ -157,6 +197,7 @@ type fileConfig struct {
 		SSRFBlacklist  []string `yaml:"ssrf_blacklist"`
 		IdempotencyTTL string   `yaml:"idempotency_ttl"`
 	} `yaml:"http_outbound"`
+	MySQL *mysqlFileConfig `yaml:"mysql"`
 }
 
 // Load 读取并校验 YAML 配置文件；路径为空时使用 DefaultPath。
@@ -261,6 +302,11 @@ func (raw fileConfig) toConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	mysqlConfig, err := parseMySQLConfig(raw.MySQL)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Redis: asynq.RedisClientOpt{
 			Addr:     addr,
@@ -281,6 +327,7 @@ func (raw fileConfig) toConfig() (Config, error) {
 		},
 		Email:           email,
 		HTTPOutbound:    httpOutbound,
+		MySQL:           mysqlConfig,
 		Concurrency:     concurrency,
 		Queues:          queues,
 		DefaultQueue:    defaultQueueName,
@@ -578,6 +625,91 @@ func parseOutboundIdempotencyTTL(raw string) (time.Duration, error) {
 	}
 	if duration <= 0 {
 		return 0, fmt.Errorf("idempotency_ttl must be positive, got %q", value)
+	}
+	return duration, nil
+}
+
+// parseMySQLConfig 校验 mysql 节并应用默认值。
+// 整节缺失（raw == nil）时返回 Enabled=false 且不做任何字段校验，由 Composition Root 输出一次 WARN。
+// 节存在时 host/database/username 必填；port 与池大小、时长非法时启动失败。
+func parseMySQLConfig(raw *mysqlFileConfig) (MySQLConfig, error) {
+	if raw == nil {
+		return MySQLConfig{Enabled: false}, nil
+	}
+
+	host := strings.TrimSpace(raw.Host)
+	if host == "" {
+		return MySQLConfig{}, fmt.Errorf("mysql.host must not be empty")
+	}
+	database := strings.TrimSpace(raw.Database)
+	if database == "" {
+		return MySQLConfig{}, fmt.Errorf("mysql.database must not be empty")
+	}
+	username := strings.TrimSpace(raw.Username)
+	if username == "" {
+		return MySQLConfig{}, fmt.Errorf("mysql.username must not be empty")
+	}
+
+	port := raw.Port
+	if port == 0 {
+		port = defaultMySQLPort
+	}
+	if port < 1 || port > 65535 {
+		return MySQLConfig{}, fmt.Errorf("mysql.port must be between 1 and 65535, got %d", raw.Port)
+	}
+
+	maxOpenConns := raw.MaxOpenConns
+	if maxOpenConns == 0 {
+		maxOpenConns = defaultMySQLMaxOpenConns
+	}
+	if maxOpenConns < 0 {
+		return MySQLConfig{}, fmt.Errorf("mysql.max_open_conns must be >= 1, got %d", raw.MaxOpenConns)
+	}
+
+	maxIdleConns := raw.MaxIdleConns
+	if maxIdleConns == 0 {
+		maxIdleConns = defaultMySQLMaxIdleConns
+	}
+	if maxIdleConns < 0 {
+		return MySQLConfig{}, fmt.Errorf("mysql.max_idle_conns must be >= 0, got %d", raw.MaxIdleConns)
+	}
+
+	connMaxLifetime, err := parseMySQLDuration(raw.ConnMaxLifetime, defaultMySQLConnMaxLifetime, "mysql.conn_max_lifetime")
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+
+	writeTimeout, err := parseMySQLDuration(raw.WriteTimeout, defaultMySQLWriteTimeout, "mysql.write_timeout")
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+
+	return MySQLConfig{
+		Enabled:         true,
+		Host:            host,
+		Port:            port,
+		Database:        database,
+		Username:        username,
+		Password:        raw.Password, // 敏感值，原样传递，日志层负责脱敏
+		MaxOpenConns:    maxOpenConns,
+		MaxIdleConns:    maxIdleConns,
+		ConnMaxLifetime: connMaxLifetime,
+		WriteTimeout:    writeTimeout,
+	}, nil
+}
+
+// parseMySQLDuration 解析 mysql 节中的时长配置；空值取默认值，非法或非正数返回错误。
+func parseMySQLDuration(raw string, defaultValue time.Duration, key string) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultValue, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a valid duration such as 1h: %w", key, err)
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %q", key, value)
 	}
 	return duration, nil
 }

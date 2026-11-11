@@ -83,13 +83,14 @@ docker compose ps
 
 | 服务 | 宿主机端口 | 说明 |
 |---|---|---|
-| `queue-gateway` | 无 | 只在容器内监听 `gateway.listen_addr`（默认 `127.0.0.1:8080`）；健康端点与 `POST /v1/tasks` 仅通过 Compose 网络访问，不发布宿主机端口。 |
+| `queue-gateway` | `${DMS_QUEUE_GATEWAY_BIND:-127.0.0.1:8090}` | 容器内监听 `gateway.listen_addr`（必须为 `0.0.0.0:8080`），默认只发布到宿主机回环 `127.0.0.1:8090`，供宿主机程序调用 `POST /v1/tasks` 与健康端点。 |
 | `queue-worker` | 无 | 无入站端口。 |
 | `asynqmon` | 无 | 只在 Compose 内部网络 `expose: 8080`，不发布宿主机端口。 |
 | `asynqmon-proxy` | `${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}` | 管理面唯一入口；默认绑定宿主机回环。全部路径要求 Basic Auth。 |
 
 - 容器通过 `host.docker.internal:host-gateway` 访问宿主机上的 Redis。
-- 不新增公网端口，也不发布 Redis 的 6379。
+- 不新增公网端口，也不发布 Redis 的 6379；gateway 默认只发布到宿主机回环 `127.0.0.1:8090`。
+- gateway 内网访问：在 `.env` 设置 `DMS_QUEUE_GATEWAY_BIND=<内网地址>:8090`，并在防火墙/安全组限制来源网段。
 - 内网/VPN 访问：在 `.env` 设置 `DMS_QUEUE_MONITOR_BIND=<内网地址>:8091`，并在防火墙/安全组限制来源网段；未设置时只监听 `127.0.0.1:8091`。
 - `DMS_QUEUE_MONITOR_BIND` 必须写成 `IP:PORT`。裸端口如 `8091` 会绑定到 `0.0.0.0:8091`（所有网卡），Compose 无法识别并阻止这种写法。
 - 端口格式非法时 Compose 在 `config`/启动阶段报错；地址不可用（网卡不存在）时 Docker 在启动阶段失败，不会回退到回环或公网监听。

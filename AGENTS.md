@@ -53,6 +53,13 @@
 - 为了形式化架构而创建没有实际价值的接口、工厂或包装层。
 - 在多个地方重复创建 Redis/Asynq 客户端或重复实现重试、超时、队列调度。
 
+数据库边界（强制）：
+
+- MySQL 仅用于任务历史旁路（`queue_task_history`），不替代 Redis/Asynq 的队列、重试、dead 或幂等存储。
+- `database/sql` 与 MySQL 驱动只允许出现在 `internal/adapter/outbound/mysql`；Domain/Application 不得 import 数据库驱动。
+- 历史写入失败只输出 WARN，不得改变任务结果；MySQL 不进入 `/readyz`，也不得作为 Worker 启动或消费的前置条件。
+- 表结构由 `migrations/` 中的 SQL 交付并人工执行，应用账号只持有必要表的读写权限。
+
 ## 4. 依赖与开源库使用规则
 
 - 常见基础设施功能优先评估成熟、维护活跃的开源库，不要默认手写轮子。
@@ -63,6 +70,7 @@
 - 不得未经批准替换 Asynq、Redis 或项目已确定的核心技术。
 - 使用 Asynq 已提供的重试、延迟任务、唯一任务等能力时，不再自建重复机制。
 - 不要把 Asynq 内部使用的 Redis 客户端误认为应用可以随意复用的公共客户端；只有确实需要直接访问 Redis 时才单独引入 `go-redis`。
+- `github.com/go-sql-driver/mysql` 仅用于任务历史旁路写入，且只允许在 `internal/adapter/outbound/mysql` 使用；不引入 ORM 或自动迁移框架。
 
 ## 5. 编码与错误处理
 

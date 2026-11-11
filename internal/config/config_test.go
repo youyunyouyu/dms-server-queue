@@ -10,8 +10,22 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+// mysqlSection 是任务历史旁路库的测试基线；整节移除用于验证「缺失即禁用历史」。
+const mysqlSection = `mysql:
+  host: mysql.example.internal
+  port: 3306
+  database: dms_queue
+  username: dms_queue
+  password: change-me
+  max_open_conns: 10
+  max_idle_conns: 5
+  conn_max_lifetime: 1h
+  write_timeout: 2s
+`
+
 // validYAML 是测试基线配置，各用例只替换需要验证的字段。
 // email 和 http_outbound 节是 Epic 4 新增的出站配置，parseEmailConfig 要求 host + from_addr 必填。
+// mysql 节是任务历史旁路配置，缺失时历史禁用但不影响 Load。
 const validYAML = `app:
   name: dms-server-queue
   environment: test
@@ -53,7 +67,7 @@ http_outbound:
     - https
   ssrf_blacklist: []
   idempotency_ttl: 24h
-`
+` + mysqlSection
 
 // writeConfig 把 YAML 内容写入临时文件并返回路径。
 func writeConfig(t *testing.T, content string) string {
@@ -113,6 +127,21 @@ func TestLoadFromFile(t *testing.T) {
 	}
 	if cfg.Gateway.Idempotency.TTL != 5*time.Minute {
 		t.Fatalf("Gateway.Idempotency.TTL = %v, want default 5m", cfg.Gateway.Idempotency.TTL)
+	}
+	if !cfg.MySQL.Enabled {
+		t.Fatal("MySQL.Enabled = false, want true when mysql section is present")
+	}
+	if cfg.MySQL.Host != "mysql.example.internal" || cfg.MySQL.Port != 3306 || cfg.MySQL.Database != "dms_queue" {
+		t.Fatalf("MySQL = %+v, want host=mysql.example.internal port=3306 database=dms_queue", cfg.MySQL)
+	}
+	if cfg.MySQL.Username != "dms_queue" || cfg.MySQL.Password != "change-me" {
+		t.Fatalf("MySQL credentials = %q/%q, want dms_queue/change-me", cfg.MySQL.Username, cfg.MySQL.Password)
+	}
+	if cfg.MySQL.MaxOpenConns != 10 || cfg.MySQL.MaxIdleConns != 5 {
+		t.Fatalf("MySQL pool = %d/%d, want 10/5", cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	}
+	if cfg.MySQL.ConnMaxLifetime != time.Hour || cfg.MySQL.WriteTimeout != 2*time.Second {
+		t.Fatalf("MySQL durations = %v/%v, want 1h/2s", cfg.MySQL.ConnMaxLifetime, cfg.MySQL.WriteTimeout)
 	}
 }
 
@@ -283,6 +312,16 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "producer key too short", old: "key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4", new: "key_sha256: deadbeef", wantKey: "key_sha256"},
 		{name: "producer key uppercase", old: "key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4", new: "key_sha256: 1052530431D0D8B11A30423283E093FE532F1500E1131663D67941B9861137C4", wantKey: "key_sha256"},
 		{name: "no active producer", old: "active: true", new: "active: false", wantKey: "at least one active"},
+		{name: "mysql missing host", old: "  host: mysql.example.internal", new: `  host: ""`, wantKey: "mysql.host"},
+		{name: "mysql missing database", old: "  database: dms_queue", new: `  database: ""`, wantKey: "mysql.database"},
+		{name: "mysql missing username", old: "  username: dms_queue", new: `  username: ""`, wantKey: "mysql.username"},
+		{name: "mysql port out of range", old: "  port: 3306", new: "  port: 70000", wantKey: "mysql.port"},
+		{name: "mysql negative max open conns", old: "  max_open_conns: 10", new: "  max_open_conns: -1", wantKey: "mysql.max_open_conns"},
+		{name: "mysql negative max idle conns", old: "  max_idle_conns: 5", new: "  max_idle_conns: -1", wantKey: "mysql.max_idle_conns"},
+		{name: "mysql invalid conn max lifetime", old: "  conn_max_lifetime: 1h", new: "  conn_max_lifetime: 1", wantKey: "mysql.conn_max_lifetime"},
+		{name: "mysql zero conn max lifetime", old: "  conn_max_lifetime: 1h", new: "  conn_max_lifetime: 0s", wantKey: "mysql.conn_max_lifetime"},
+		{name: "mysql invalid write timeout", old: "  write_timeout: 2s", new: "  write_timeout: quickly", wantKey: "mysql.write_timeout"},
+		{name: "mysql zero write timeout", old: "  write_timeout: 2s", new: "  write_timeout: 0s", wantKey: "mysql.write_timeout"},
 	}
 
 	for _, testCase := range tests {
@@ -355,5 +394,56 @@ func TestLoadEmailSSL(t *testing.T) {
 				t.Fatalf("Email.SSL = %v, want %v", cfg.Email.SSL, tc.want)
 			}
 		})
+	}
+}
+
+// TestLoadMySQLDefaults 确保 mysql 节省略可选字段时回落到文档化默认值。
+func TestLoadMySQLDefaults(t *testing.T) {
+	content := validYAML
+	for _, line := range []string{
+		"  port: 3306\n",
+		"  max_open_conns: 10\n",
+		"  max_idle_conns: 5\n",
+		"  conn_max_lifetime: 1h\n",
+		"  write_timeout: 2s\n",
+	} {
+		content = strings.Replace(content, line, "", 1)
+	}
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.MySQL.Enabled {
+		t.Fatal("MySQL.Enabled = false, want true")
+	}
+	if cfg.MySQL.Port != 3306 {
+		t.Fatalf("MySQL.Port = %d, want default 3306", cfg.MySQL.Port)
+	}
+	if cfg.MySQL.MaxOpenConns != 10 || cfg.MySQL.MaxIdleConns != 5 {
+		t.Fatalf("MySQL pool = %d/%d, want defaults 10/5", cfg.MySQL.MaxOpenConns, cfg.MySQL.MaxIdleConns)
+	}
+	if cfg.MySQL.ConnMaxLifetime != time.Hour {
+		t.Fatalf("MySQL.ConnMaxLifetime = %v, want default 1h", cfg.MySQL.ConnMaxLifetime)
+	}
+	if cfg.MySQL.WriteTimeout != 2*time.Second {
+		t.Fatalf("MySQL.WriteTimeout = %v, want default 2s", cfg.MySQL.WriteTimeout)
+	}
+}
+
+// TestLoadWithoutMySQLSectionDisablesHistory 确保「整节缺失」不是配置错误：
+// 历史写入禁用（Enabled=false），进程仍可正常启动。
+func TestLoadWithoutMySQLSectionDisablesHistory(t *testing.T) {
+	content := strings.Replace(validYAML, mysqlSection, "", 1)
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v, want nil when mysql section is absent", err)
+	}
+	if cfg.MySQL.Enabled {
+		t.Fatal("MySQL.Enabled = true, want false when mysql section is absent")
+	}
+	if cfg.MySQL.Host != "" || cfg.MySQL.Port != 0 {
+		t.Fatalf("MySQL = %+v, want zero value when section is absent", cfg.MySQL)
 	}
 }

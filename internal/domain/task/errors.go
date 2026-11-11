@@ -30,8 +30,14 @@ func (p *PermanentError) Error() string {
 	return ErrPermanentTaskFailure.Error()
 }
 
-// Unwrap 让 errors.Is/As 能穿透到底层错误；同时让 errors.Is(err, ErrPermanentTaskFailure) 成立。
-func (p *PermanentError) Unwrap() error { return ErrPermanentTaskFailure }
+// Unwrap 同时暴露「永久失败」分类与底层错误，使 errors.Is(err, ErrPermanentTaskFailure)
+// 与 errors.Is(err, ErrInvalidPayload) 等底层哨兵判断都能成立。
+func (p *PermanentError) Unwrap() []error {
+	if p.inner == nil {
+		return []error{ErrPermanentTaskFailure}
+	}
+	return []error{ErrPermanentTaskFailure, p.inner}
+}
 
 // NewPermanent 把 err 包装为 PermanentError；err 为 nil 时返回 ErrPermanentTaskFailure 本身。
 // 若 err 已是 *PermanentError，直接原样返回（不二次包装）。

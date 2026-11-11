@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "updatedAt": "2026-11-11T06:55:10.055Z",
+  "projects": {
+    "9031979": {
+      "branches": {},
+      "lastGuardError": {
+        "type": "guard_error",
+        "projectId": 9031979,
+        "message": "Automation caller branch required",
+        "createdAt": "2026-11-11T06:55:10.054Z"
+      },
+      "recentEvents": [
+        {
+          "type": "guard_error",
+          "projectId": 9031979,
+          "message": "Automation caller branch required",
+          "createdAt": "2026-11-11T06:55:10.054Z"
+        }
+      ]
+    }
+  },
+  "recentEvents": [
+    {
+      "type": "guard_error",
+      "projectId": 9031979,
+      "message": "Automation caller branch required",
+      "createdAt": "2026-11-11T06:55:10.054Z"
+    }
+  ]
+}

@@ -18,6 +18,7 @@ import (
 	"dms-server-queue/internal/adapter/inbound/worker"
 	asynqadapter "dms-server-queue/internal/adapter/outbound/asynq"
 	httpclientadapter "dms-server-queue/internal/adapter/outbound/httpclient"
+	mysqladapter "dms-server-queue/internal/adapter/outbound/mysql"
 	redisadapter "dms-server-queue/internal/adapter/outbound/redis"
 	smtpadapter "dms-server-queue/internal/adapter/outbound/smtp"
 	"dms-server-queue/internal/application/handler"
@@ -176,13 +177,41 @@ func runWorker(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, 
 		return fmt.Errorf("worker: failed to register handler for %q (not found in registry)", task.TypeHTTPPost)
 	}
 
+	// ===== 任务历史旁路装配 =====
+	// mysql 配置缺失或连接失败都只禁用历史写入，不阻塞 Worker 启动与消费；
+	// 历史错误由 Worker 在写入时降级为 WARN，不改变任务结果。
+	history, closeHistory := newTaskHistory(cfg, logger)
+	if closeHistory != nil {
+		defer func() {
+			if err := closeHistory(); err != nil {
+				logger.Warn("close mysql history failed", port.F("error", err))
+			}
+		}()
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := worker.New(cfg, logger, asynqLogger, registry).Run(ctx); err != nil {
+	if err := worker.New(cfg, logger, asynqLogger, registry, history).Run(ctx); err != nil {
 		return fmt.Errorf("run worker: %w", err)
 	}
 	return nil
+}
+
+// newTaskHistory 依据配置构建任务历史适配器；禁用时返回 nil 与 nil 关闭函数。
+// 配置缺失或连接失败只输出 WARN，不阻塞 Worker 启动；写入失败由 Worker 侧降级为 WARN。
+func newTaskHistory(cfg config.Config, logger port.Logger) (port.TaskHistory, func() error) {
+	if !cfg.MySQL.Enabled {
+		logger.Warn("task history disabled: mysql config missing")
+		return nil, nil
+	}
+
+	history, err := mysqladapter.New(cfg.MySQL, logger)
+	if err != nil {
+		logger.Warn("task history disabled", port.F("error", err))
+		return nil, nil
+	}
+	return history, history.Close
 }
 
 // runEnqueuePing 投递一条冒烟任务并输出 task_id 与 queue。

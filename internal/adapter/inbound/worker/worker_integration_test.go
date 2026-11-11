@@ -184,7 +184,7 @@ func (quietAsynqLogger) Fatal(...interface{}) {}
 func startIntegrationWorker(t *testing.T, cfg config.Config, logger *integrationLogger) func() error {
 	t.Helper()
 
-	worker := New(cfg, logger, quietAsynqLogger{}, newRegistryWithHandlers())
+	worker := New(cfg, logger, quietAsynqLogger{}, newRegistryWithHandlers(), nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -285,7 +285,7 @@ func TestFailedTaskRetriedOnceAgainstRedis(t *testing.T) {
 		return errors.New("temporary downstream issue")
 	})
 
-	worker := New(cfg, logger, quietAsynqLogger{}, registry)
+	worker := New(cfg, logger, quietAsynqLogger{}, registry, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- worker.Run(ctx) }()
@@ -505,7 +505,7 @@ func TestTimeoutHandlerTriggersRetryAgainstRedis(t *testing.T) {
 
 	cfg := integrationConfig()
 	logger := &integrationLogger{}
-	worker := New(cfg, logger, quietAsynqLogger{}, registry)
+	worker := New(cfg, logger, quietAsynqLogger{}, registry, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- worker.Run(ctx) }()
@@ -590,7 +590,7 @@ func TestRecoverableErrorWarnsOnExhaustionAgainstRedis(t *testing.T) {
 
 	cfg := integrationConfig()
 	logger := &integrationLogger{}
-	worker := New(cfg, logger, quietAsynqLogger{}, registry)
+	worker := New(cfg, logger, quietAsynqLogger{}, registry, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- worker.Run(ctx) }()

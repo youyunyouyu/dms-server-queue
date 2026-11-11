@@ -12,7 +12,7 @@
 | `GET` | `/readyz` | Redis 就绪探针 |
 
 - 本地运行 gateway 时基址为 `http://127.0.0.1:8080`（`gateway.listen_addr` 默认值）。
-- Docker Compose 中 gateway 不发布宿主机端口，生产者通过 Compose 网络访问 `http://queue-gateway:8080`。
+- Docker Compose 中 gateway 把容器内 `8080` 发布到宿主机 `${DMS_QUEUE_GATEWAY_BIND:-127.0.0.1:8090}`，宿主机程序可访问 `http://127.0.0.1:8090`；同网络容器仍可用 `http://queue-gateway:8080`。
 - 除健康端点外，`/v1/*` 一律要求认证，且经过 payload 大小限制与速率限制。
 
 ## 2. 认证

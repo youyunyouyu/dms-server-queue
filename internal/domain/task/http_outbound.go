@@ -30,21 +30,21 @@ type EmailPayload struct {
 func ValidateEmailPayload(data json.RawMessage) error {
 	var p EmailPayload
 	if err := json.Unmarshal(data, &p); err != nil {
-		return NewPermanent(fmt.Errorf("email:send payload must be valid JSON: %w", err))
+		return NewPermanent(fmt.Errorf("%w: email:send payload must be valid JSON: %w", ErrInvalidPayload, err))
 	}
 	if strings.TrimSpace(p.BusinessID) == "" {
-		return NewPermanent(errors.New("email:send business_id is required"))
+		return NewPermanent(fmt.Errorf("%w: email:send business_id is required", ErrInvalidPayload))
 	}
 	if len(p.To) == 0 {
-		return NewPermanent(errors.New("email:send to must not be empty"))
+		return NewPermanent(fmt.Errorf("%w: email:send to must not be empty", ErrInvalidPayload))
 	}
 	for i, addr := range p.To {
 		if !isValidEmailAddress(addr) {
-			return NewPermanent(fmt.Errorf("email:send to[%d] %q is not a valid email address", i, addr))
+			return NewPermanent(fmt.Errorf("%w: email:send to[%d] %q is not a valid email address", ErrInvalidPayload, i, addr))
 		}
 	}
 	if strings.TrimSpace(p.TemplateID) == "" {
-		return NewPermanent(errors.New("email:send template_id is required"))
+		return NewPermanent(fmt.Errorf("%w: email:send template_id is required", ErrInvalidPayload))
 	}
 	return nil
 }
@@ -89,16 +89,16 @@ type HTTPPayload struct {
 func ValidateHTTPPayload(data json.RawMessage) error {
 	var p HTTPPayload
 	if err := json.Unmarshal(data, &p); err != nil {
-		return NewPermanent(fmt.Errorf("http:post payload must be valid JSON: %w", err))
+		return NewPermanent(fmt.Errorf("%w: http:post payload must be valid JSON: %w", ErrInvalidPayload, err))
 	}
 	if strings.TrimSpace(p.BusinessID) == "" {
-		return NewPermanent(errors.New("http:post business_id is required"))
+		return NewPermanent(fmt.Errorf("%w: http:post business_id is required", ErrInvalidPayload))
 	}
 	if strings.TrimSpace(p.URL) == "" {
-		return NewPermanent(errors.New("http:post url is required"))
+		return NewPermanent(fmt.Errorf("%w: http:post url is required", ErrInvalidPayload))
 	}
 	if len(p.URL) > 2048 {
-		return NewPermanent(fmt.Errorf("http:post url exceeds 2048 bytes, got %d", len(p.URL)))
+		return NewPermanent(fmt.Errorf("%w: http:post url exceeds 2048 bytes, got %d", ErrInvalidPayload, len(p.URL)))
 	}
 	return nil
 }

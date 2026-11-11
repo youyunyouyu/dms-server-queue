@@ -9,8 +9,9 @@ redis:
   password: change-me
   db: 5
 gateway:
-  # gateway 仅容器内监听，不发布到宿主机公网端口。
-  listen_addr: 127.0.0.1:8080
+  # 容器内必须监听 0.0.0.0，Compose 端口映射才能把宿主机请求转发进来；
+  # 实际暴露范围由 .env 的 DMS_QUEUE_GATEWAY_BIND 控制（默认 127.0.0.1:8090）。
+  listen_addr: 0.0.0.0:8080
   # 单个请求体最大字节数，超过返回 413；默认 1 MiB。
   max_payload_bytes: 1048576
   # 每个 producer 独立的进程内令牌桶配额：rps 为补充速率，burst 为桶容量（缺省 = rps）。
@@ -82,3 +83,21 @@ http_outbound:
     - https
   ssrf_blacklist: []
   idempotency_ttl: 24h
+
+# mysql 节 — 任务历史旁路存储（可选，仅 Worker 使用）。
+# 整节缺失即禁用历史写入：Worker 正常启动并输出一次 WARN，任务与队列语义不变。
+# MySQL 不进入 /readyz，也不作为 Worker 启动或消费的前置条件。
+# password 属于敏感值：只通过不入库的 configs/config.yaml 或 Secret 只读挂载注入，不要提交真实值。
+# 建表脚本见 migrations/0001_create_queue_task_history.sql，由运维人工执行；
+# 应用账号只需 queue_task_history 的 SELECT/INSERT/UPDATE 权限，不需要 DDL 权限。
+# 默认值：port=3306、max_open_conns=10、max_idle_conns=5、conn_max_lifetime=1h、write_timeout=2s。
+mysql:
+  host: mysql.example.internal
+  port: 3306
+  database: dms_queue
+  username: dms_queue
+  password: change-me
+  max_open_conns: 10
+  max_idle_conns: 5
+  conn_max_lifetime: 1h
+  write_timeout: 2s

@@ -312,7 +312,7 @@ func startIntegrationWorker(t *testing.T, cfg config.Config, logger *integration
 
 	registry := task.NewRegistry()
 	registry.RegisterHandler(task.TypeSystemPing, apphandler.PingHandler)
-	worker := workeradapter.New(cfg, logger, integrationQuietAsynqLogger{}, registry)
+	worker := workeradapter.New(cfg, logger, integrationQuietAsynqLogger{}, registry, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {

@@ -12,6 +12,7 @@ import (
 	"github.com/hibiken/asynq"
 
 	"dms-server-queue/internal/application/port"
+	"dms-server-queue/internal/config"
 	"dms-server-queue/internal/domain/task"
 )
 
@@ -81,6 +82,37 @@ func toMap(fields []port.Field) map[string]any {
 		result[field.Key] = field.Value
 	}
 	return result
+}
+
+// fakeHistory 是任务历史端口的测试替身，记录每次写入并可按需返回错误。
+type fakeHistory struct {
+	mu      sync.Mutex
+	records []port.TaskHistoryRecord
+	err     error
+}
+
+func (h *fakeHistory) Record(_ context.Context, record port.TaskHistoryRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, record)
+	return h.err
+}
+
+func (h *fakeHistory) snapshot() []port.TaskHistoryRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]port.TaskHistoryRecord(nil), h.records...)
+}
+
+// countMessage 统计指定消息的日志条数。
+func (l *recordingLogger) countMessage(msg string) int {
+	count := 0
+	for _, record := range l.info {
+		if record.msg == msg {
+			count++
+		}
+	}
+	return count
 }
 
 // ---------- 永久/可恢复错误分类测试 ----------
@@ -552,5 +584,171 @@ func TestHandleExhaustingRetriesLogsWarn(t *testing.T) {
 	}
 	if !foundWarn {
 		t.Fatal("expected WARN 'task exhausting retries' was not logged")
+	}
+}
+
+// ---------- 成功终态历史写入 ----------
+
+// discardAsynqLogger 丢弃 Asynq 内部日志，供 New 的构造测试使用。
+type discardAsynqLogger struct{}
+
+func (discardAsynqLogger) Debug(...interface{}) {}
+func (discardAsynqLogger) Info(...interface{})  {}
+func (discardAsynqLogger) Warn(...interface{})  {}
+func (discardAsynqLogger) Error(...interface{}) {}
+func (discardAsynqLogger) Fatal(...interface{}) {}
+
+// TestNewUsesConfiguredHistoryTimeout 验证历史写入超时取 mysql.write_timeout，未配置时回落到 2s。
+func TestNewUsesConfiguredHistoryTimeout(t *testing.T) {
+	tests := []struct {
+		name       string
+		configured time.Duration
+		want       time.Duration
+	}{
+		{name: "使用配置值", configured: 5 * time.Second, want: 5 * time.Second},
+		{name: "未配置时回落 2s", configured: 0, want: defaultHistoryTimeout},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			cfg := config.Config{MySQL: config.MySQLConfig{WriteTimeout: testCase.configured}}
+			worker := New(cfg, &recordingLogger{}, discardAsynqLogger{}, task.NewRegistry(), nil)
+			if worker.historyTimeout != testCase.want {
+				t.Fatalf("historyTimeout = %v, want %v", worker.historyTimeout, testCase.want)
+			}
+		})
+	}
+}
+
+// TestHandleWritesSuccessHistory 验证成功任务会把终态记录写入历史端口。
+func TestHandleWritesSuccessHistory(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
+	worker := &Worker{logger: logger, registry: registry, history: history, historyTimeout: time.Second}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-history", "", data)
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != nil {
+		t.Fatalf("handle() error = %v, want nil", err)
+	}
+
+	records := history.snapshot()
+	if len(records) != 1 {
+		t.Fatalf("history records = %d, want 1", len(records))
+	}
+	record := records[0]
+	if record.Status != port.TaskHistoryStatusSucceeded {
+		t.Fatalf("Status = %q, want %q", record.Status, port.TaskHistoryStatusSucceeded)
+	}
+	if record.TaskType != string(task.TypeSystemPing) {
+		t.Fatalf("TaskType = %q, want %q", record.TaskType, task.TypeSystemPing)
+	}
+	if record.ProducerID != task.DefaultProducerID || record.CorrelationID != "corr-history" {
+		t.Fatalf("ProducerID/CorrelationID = %q/%q, want %q/corr-history",
+			record.ProducerID, record.CorrelationID, task.DefaultProducerID)
+	}
+	if string(record.Data) != string(data) {
+		t.Fatalf("Data = %s, want %s", record.Data, data)
+	}
+	if record.DataTruncated {
+		t.Fatal("DataTruncated = true, want false for small payload")
+	}
+	if record.StartedAt.IsZero() || record.CompletedAt.Before(record.StartedAt) {
+		t.Fatalf("times = %v/%v, want started before completed", record.StartedAt, record.CompletedAt)
+	}
+	if record.RetryCount != 0 {
+		t.Fatalf("RetryCount = %d, want 0", record.RetryCount)
+	}
+}
+
+// TestHandleHistoryErrorDoesNotFailTask 验证历史写入失败只输出 WARN，不改变任务成功结果。
+func TestHandleHistoryErrorDoesNotFailTask(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{err: errors.New("mysql unavailable")}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
+	worker := &Worker{logger: logger, registry: registry, history: history, historyTimeout: time.Second}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-history-error", "", json.RawMessage(`{"message":"hello"}`))
+	payload, _ := json.Marshal(envelope)
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != nil {
+		t.Fatalf("handle() error = %v, want nil even when history write fails", err)
+	}
+	if len(history.snapshot()) != 1 {
+		t.Fatalf("history records = %d, want 1 attempted write", len(history.snapshot()))
+	}
+	if logger.countMessage("task history write failed") != 1 {
+		t.Fatalf("logged %d history WARN records, want 1", logger.countMessage("task history write failed"))
+	}
+	for _, record := range logger.info {
+		if record.msg != "task history write failed" {
+			continue
+		}
+		for _, key := range []string{"task_id", "task_type", "queue", "error"} {
+			if _, ok := record.fields[key]; !ok {
+				t.Fatalf("history WARN missing %q field: %+v", key, record.fields)
+			}
+		}
+	}
+}
+
+// TestHandleMarksOversizedDataAsTruncated 验证 data 超过 64KB 时记录被标记为截断。
+func TestHandleMarksOversizedDataAsTruncated(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
+	worker := &Worker{logger: logger, registry: registry, history: history, historyTimeout: time.Second}
+
+	// 构造合法 JSON：{"message":"xxx..."}，总长度 = 14 + n。
+	data := json.RawMessage(`{"message":"` + strings.Repeat("x", 65523) + `"}`)
+	if len(data) != port.TaskHistoryMaxDataBytes+1 {
+		t.Fatalf("test payload length = %d, want %d", len(data), port.TaskHistoryMaxDataBytes+1)
+	}
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-oversized", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != nil {
+		t.Fatalf("handle() error = %v, want nil", err)
+	}
+
+	records := history.snapshot()
+	if len(records) != 1 {
+		t.Fatalf("history records = %d, want 1", len(records))
+	}
+	if !records[0].DataTruncated {
+		t.Fatal("DataTruncated = false, want true for payload over 64KB")
+	}
+	if len(records[0].Data) != port.TaskHistoryMaxDataBytes+1 {
+		t.Fatalf("Data length = %d, want raw payload passed through to adapter", len(records[0].Data))
+	}
+}
+
+// TestHandleWithoutHistoryDoesNotPanic 验证未配置 MySQL（history 为 nil）时成功路径不额外写历史。
+func TestHandleWithoutHistoryDoesNotPanic(t *testing.T) {
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
+	worker := &Worker{logger: logger, registry: registry, history: nil, historyTimeout: time.Second}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-no-history", "", json.RawMessage(`{"message":"hello"}`))
+	payload, _ := json.Marshal(envelope)
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != nil {
+		t.Fatalf("handle() error = %v, want nil", err)
+	}
+	if logger.countMessage("task completed") != 1 {
+		t.Fatalf("task completed logs = %d, want 1", logger.countMessage("task completed"))
+	}
+	if logger.countMessage("task history write failed") != 0 {
+		t.Fatal("unexpected history WARN when history port is nil")
 	}
 }

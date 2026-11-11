@@ -127,3 +127,20 @@
   **两套幂等隔离**：Gateway 投递幂等 key 为 `dmsq:idem:{producer}:{task_type}:{key}`（保存首次 `TaskResult`，TTL `gateway.idempotency.ttl` 默认 5m）；业务执行幂等 key 为 `dmsq:biz:{business_id}`（仅布尔标记，TTL 由出站配置默认 24h）。前缀不同、语义不同，互不替代。
 - 理由：出站目标由调用方决定，SSRF 属于安全业务规则而非传输细节，放在 Domain 便于复用与单测；错误分类遵循 AD-3「永久错误不重试」；校验先于幂等保证 dead 任务不污染幂等记录。
 - 已知局限：SSRF 校验后到实际连接之间仍存在 DNS rebinding 时间窗（DNS 二次解析可能返回不同 IP），v1 未实现「解析即固定 IP 连接」；如安全等级提高需单独设计受控 Transport。`net.LookupIP` 使用默认 resolver 与默认 context，无法按单次请求设置解析超时。
+
+## 2026-11-11
+
+### D-018：任务历史 MySQL 旁路（tracer）
+
+- 相关 ADR：`docs/adr/0002-task-history-mysql.md`
+- 摘要：epic-task-history 故事 1 建立成功终态历史的完整最小闭环 —
+  **端口形状**：Application 层只新增 `port.TaskHistoryRecord`（`task_id`/`task_type`/`queue`/`producer_id`/`correlation_id`/`retry_count`/起止时间/`duration_ms`/`data`/`data_truncated`/`status`）与 `TaskHistory.Record(ctx, record) error`，不暴露 MySQL 或 `database/sql` 类型。
+  **写入口位置**：成功钩子放在 Worker 适配器（`handle` 输出 `task completed` 之后），因为 `task_id`/`queue`/`retry_count`/起止时间只有该处可得；后续最终失败写入（故事 2）复用同一位置。
+  **独立超时**：使用 `context.WithoutCancel(ctx)` 派生 2s 超时，任务因超时被取消后历史仍可落库；`history == nil`（未配置或打开失败）直接跳过。
+  **失败语义**：任何历史写入错误只输出 WARN（含 `task_id`/`task_type`/`queue`），任务仍返回 nil；MySQL 启动时不可达只 WARN 并禁用历史，不阻塞 Worker 启动与消费，也不进入 `/readyz`。
+  **64KB 策略**：`data` 原样存 JSON；恰好 65536 字节保留，超过则 `data = NULL`、`data_truncated = 1` 并输出 WARN；Worker 与适配器共用 `port.TaskHistoryMaxDataBytes` 常量。
+  **配置缺失**：`mysql` 整节缺失时 `MySQL.Enabled = false`，Composition Root 输出一次 `task history disabled: mysql config missing`，进程正常启动。
+  **DDL 归属**：表结构只由 `migrations/0001_create_queue_task_history.sql` 提供并人工执行，应用账号只需该表的读写权限，不需要 DDL 权限；不引入 ORM 与自动迁移。
+  **驱动连接方式**：使用 `mysql.NewConnector` + `sql.OpenDB`，不拼接 DSN 字符串；避免密码含 `@`/`/`/`?` 时解析失败，也避免连接串（含密码）出现在错误信息或日志中。
+- 理由：历史写入是旁路能力，必须与任务结果解耦；成功/失败终态只有 Worker 知道，放在适配器比包一层 Handler 更直接；独立超时避免「任务已超时取消 → 历史也写不进去」；DDL 与应用权限分离降低生产账号权限。
+- 已知局限：best-effort 不重试、不补录；Worker 在「`task completed`」与「历史写入」之间崩溃会缺失该条记录；`data` 可能含收件人/URL 等业务数据，历史表需按业务数据等级管控访问；`data` 截断只告警不改变任务结果。

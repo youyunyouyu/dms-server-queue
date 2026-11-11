@@ -644,6 +644,163 @@ func TestPostTasksIdempotentDuplicateReturnsSameBody(t *testing.T) {
 	}
 }
 
+// 以下测试覆盖 email:send / http:post 经 POST /v1/tasks 的投递契约。
+
+func TestPostEmailTaskReturns202AndPassesPayload(t *testing.T) {
+	publisher := &fakePublisher{taskID: "email-task-1"}
+	server := newTestServer(t, publisher)
+
+	body := `{"task_type":"email:send","correlation_id":"corr-email-1","data":{"business_id":"biz-email-1","to":["a@b.com"],"template_id":"welcome","vars":{"name":"Alice"}}}`
+	recorder := doPost(t, server, body, "")
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body = %s", recorder.Code, recorder.Body.String())
+	}
+
+	var resp taskResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.TaskID != "email-task-1" {
+		t.Fatalf("task_id = %q, want email-task-1", resp.TaskID)
+	}
+	if resp.TaskType != string(task.TypeEmailSend) {
+		t.Fatalf("task_type = %q, want %q", resp.TaskType, task.TypeEmailSend)
+	}
+	if publisher.last.TaskType != task.TypeEmailSend {
+		t.Fatalf("publisher task_type = %q, want %q", publisher.last.TaskType, task.TypeEmailSend)
+	}
+	if publisher.last.Queue != task.QueueDefault {
+		t.Fatalf("publisher queue = %q, want %q", publisher.last.Queue, task.QueueDefault)
+	}
+	if publisher.last.CorrelationID != "corr-email-1" {
+		t.Fatalf("publisher correlation_id = %q, want corr-email-1", publisher.last.CorrelationID)
+	}
+
+	// data 必须原样透传给发布端口，不能被 Gateway 改写。
+	var payload task.EmailPayload
+	if err := json.Unmarshal(publisher.last.Data, &payload); err != nil {
+		t.Fatalf("unmarshal publisher data: %v", err)
+	}
+	if payload.BusinessID != "biz-email-1" || payload.TemplateID != "welcome" {
+		t.Fatalf("publisher data = %+v, want business_id=biz-email-1 template_id=welcome", payload)
+	}
+	if len(payload.To) != 1 || payload.To[0] != "a@b.com" {
+		t.Fatalf("publisher to = %v, want [a@b.com]", payload.To)
+	}
+}
+
+func TestPostHTTPPostTaskReturns202AndPassesPayload(t *testing.T) {
+	publisher := &fakePublisher{taskID: "http-task-1"}
+	server := newTestServer(t, publisher)
+
+	body := `{"task_type":"http:post","correlation_id":"corr-http-1","data":{"business_id":"biz-http-1","url":"https://partner.example.com/hooks/order","body":{"order_id":"1001","status":"paid"},"headers":{"X-Signature":"sig"}}}`
+	recorder := doPost(t, server, body, "")
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202; body = %s", recorder.Code, recorder.Body.String())
+	}
+
+	var resp taskResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.TaskID != "http-task-1" {
+		t.Fatalf("task_id = %q, want http-task-1", resp.TaskID)
+	}
+	if resp.TaskType != string(task.TypeHTTPPost) {
+		t.Fatalf("task_type = %q, want %q", resp.TaskType, task.TypeHTTPPost)
+	}
+	if publisher.last.TaskType != task.TypeHTTPPost {
+		t.Fatalf("publisher task_type = %q, want %q", publisher.last.TaskType, task.TypeHTTPPost)
+	}
+	if publisher.last.Queue != task.QueueDefault {
+		t.Fatalf("publisher queue = %q, want %q", publisher.last.Queue, task.QueueDefault)
+	}
+	if publisher.last.CorrelationID != "corr-http-1" {
+		t.Fatalf("publisher correlation_id = %q, want corr-http-1", publisher.last.CorrelationID)
+	}
+
+	var payload task.HTTPPayload
+	if err := json.Unmarshal(publisher.last.Data, &payload); err != nil {
+		t.Fatalf("unmarshal publisher data: %v", err)
+	}
+	if payload.BusinessID != "biz-http-1" || payload.URL != "https://partner.example.com/hooks/order" {
+		t.Fatalf("publisher data = %+v, want business_id=biz-http-1 url=https://partner.example.com/hooks/order", payload)
+	}
+}
+
+func TestPostEmailTaskInvalidPayloadReturns400(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{name: "business_id 为空", data: `{"to":["a@b.com"],"template_id":"welcome"}`},
+		{name: "to 为空", data: `{"business_id":"biz","to":[],"template_id":"welcome"}`},
+		{name: "邮箱非法", data: `{"business_id":"biz","to":["not-an-email"],"template_id":"welcome"}`},
+		{name: "template_id 为空", data: `{"business_id":"biz","to":["a@b.com"]}`},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			publisher := &fakePublisher{taskID: "t1"}
+			server := newTestServer(t, publisher)
+
+			body := `{"task_type":"email:send","data":` + testCase.data + `}`
+			recorder := doPost(t, server, body, "")
+
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", recorder.Code, recorder.Body.String())
+			}
+			var resp errorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal error body: %v", err)
+			}
+			if resp.Code != codeInvalidPayload {
+				t.Fatalf("code = %q, want %q", resp.Code, codeInvalidPayload)
+			}
+			if publisher.calls != 0 {
+				t.Fatalf("publisher calls = %d, want 0 for invalid payload", publisher.calls)
+			}
+		})
+	}
+}
+
+func TestPostHTTPPostTaskInvalidPayloadReturns400(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+	}{
+		{name: "business_id 为空", data: `{"url":"https://example.com/callback"}`},
+		{name: "url 为空", data: `{"business_id":"biz"}`},
+		{name: "url 超长", data: `{"business_id":"biz","url":"https://example.com/` + strings.Repeat("a", 2100) + `"}`},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			publisher := &fakePublisher{taskID: "t1"}
+			server := newTestServer(t, publisher)
+
+			body := `{"task_type":"http:post","data":` + testCase.data + `}`
+			recorder := doPost(t, server, body, "")
+
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400; body = %s", recorder.Code, recorder.Body.String())
+			}
+			var resp errorResponse
+			if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal error body: %v", err)
+			}
+			if resp.Code != codeInvalidPayload {
+				t.Fatalf("code = %q, want %q", resp.Code, codeInvalidPayload)
+			}
+			if publisher.calls != 0 {
+				t.Fatalf("publisher calls = %d, want 0 for invalid payload", publisher.calls)
+			}
+		})
+	}
+}
+
 func TestPostTasksPublisherFailureReturns503(t *testing.T) {
 	publisher := &fakePublisher{err: errors.New("redis down")}
 	server := newTestServer(t, publisher)

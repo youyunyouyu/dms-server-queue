@@ -1,59 +1,4 @@
-# gateway 与 worker 共用同一镜像，仅 command 不同；Redis 复用现有实例，本文件不启动 Redis。
-x-app-base: &app-base
-  build:
-    context: .
-    dockerfile: Dockerfile
-    args:
-      # 镜像版本与 commit 追溯标签保持同一来源。
-      VERSION: ${DMS_QUEUE_IMAGE_TAG:?DMS_QUEUE_IMAGE_TAG must be set}
-  image: ${DMS_QUEUE_IMAGE:-dms-server-queue}:${DMS_QUEUE_IMAGE_TAG:?DMS_QUEUE_IMAGE_TAG must be set}
-  restart: unless-stopped
-  init: true
-  stop_grace_period: 35s
-  extra_hosts:
-    - "host.docker.internal:host-gateway"
-  security_opt:
-    - no-new-privileges:true
-  volumes:
-    # 两个应用容器都读取挂载的 YAML 配置，凭据不会打进镜像。
-    - ./configs/config.yaml:/app/configs/config.yaml:ro
-  logging:
-    driver: json-file
-    options:
-      max-size: "20m"
-      max-file: "5"
-
 services:
-  queue-gateway:
-    <<: *app-base
-    container_name: dms-server-queue-gateway
-    command: ["gateway"]
-    # 仅容器内监听，不发布宿主机端口。
-    healthcheck:
-      # 依赖 configs/config.yaml 中 gateway.listen_addr 的默认端口 8080；
-      # 若修改监听端口，必须同步修改此处。
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
-
-  queue-worker:
-    <<: *app-base
-    container_name: dms-server-queue-worker
-    command: ["worker"]
-    # 注意：YAML 合并键中子级 volumes 会整体覆盖基类，因此这里必须重复配置文件挂载。
-    # 邮件模板以只读方式挂载到工作目录下，与 email.template_dir: templates/email 对应；改模板无需重建镜像。
-    volumes:
-      - ./configs/config.yaml:/app/configs/config.yaml:ro
-      - ./templates:/app/templates:ro
-    healthcheck:
-      # Worker 无 HTTP 端口，用进程级探针判断存活；procps 提供 pidof。
-      test: ["CMD-SHELL", "pidof dms-server-queue > /dev/null"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 10s
 
   asynqmon:
     # 基于固定 0.7.2 镜像追加 TCP 探针；上游 scratch 镜像无 shell/curl，且没有零退出的内置参数。
@@ -77,7 +22,7 @@ services:
       - "8080"
     healthcheck:
       # 探针只验证 Web UI 端口可连接，不反映 Redis 连通性。
-      test: ["CMD", "/healthcheck"]
+      test: [ "CMD", "/healthcheck" ]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -124,7 +69,7 @@ services:
       - no-new-privileges:true
     healthcheck:
       # 只验证反代端口可连接；上游不可用时表现为 502，由 nginx error log 记录。
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 8080"]
+      test: [ "CMD-SHELL", "nc -z 127.0.0.1 8080" ]
       interval: 10s
       timeout: 3s
       retries: 3
