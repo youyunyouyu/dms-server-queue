@@ -17,7 +17,12 @@ import (
 	httpadapter "dms-server-queue/internal/adapter/inbound/http"
 	"dms-server-queue/internal/adapter/inbound/worker"
 	asynqadapter "dms-server-queue/internal/adapter/outbound/asynq"
+	httpclientadapter "dms-server-queue/internal/adapter/outbound/httpclient"
+	redisadapter "dms-server-queue/internal/adapter/outbound/redis"
+	smtpadapter "dms-server-queue/internal/adapter/outbound/smtp"
+	"dms-server-queue/internal/application/handler"
 	"dms-server-queue/internal/application/port"
+	"dms-server-queue/internal/application/usecase"
 	"dms-server-queue/internal/config"
 	"dms-server-queue/internal/domain/task"
 	"dms-server-queue/internal/observability"
@@ -26,7 +31,7 @@ import (
 const usage = `用法：dms-queue <command>
 
 可用子命令：
-  gateway        启动 HTTP 健康检查服务
+  gateway        启动 HTTP 健康检查与任务投递服务
   worker         启动任务 Worker
   enqueue-ping   投递一条 system:ping 冒烟任务`
 
@@ -67,9 +72,11 @@ func run(args []string) error {
 	}()
 
 	registry := task.NewRegistry()
+	// 装配各任务类型的 Handler；Composition Root 唯一持有 TaskHandler 绑定权。
+	registry.RegisterHandler(task.TypeSystemPing, handler.PingHandler)
 	switch command {
 	case "gateway":
-		return runGateway(cfg, logger)
+		return runGateway(cfg, logger, registry)
 	case "worker":
 		return runWorker(cfg, logger, observability.NewAsynqLogger(base), registry)
 	case "enqueue-ping":
@@ -79,18 +86,31 @@ func run(args []string) error {
 	}
 }
 
-// runGateway 启动仅提供健康端点的 HTTP 服务，收到信号后优雅关闭。
-func runGateway(cfg config.Config, logger port.Logger) error {
-	pinger := httpadapter.NewRedisPinger(cfg.Redis.Addr, cfg.Redis.Username, cfg.Redis.Password, cfg.Redis.DB)
+// runGateway 启动提供健康端点与任务投递 API 的 HTTP 服务，收到信号后优雅关闭。
+func runGateway(cfg config.Config, logger port.Logger, registry *task.Registry) error {
+	// Redis 客户端由 Composition Root 创建，供就绪探测与幂等存储共享，避免重复建连。
+	redisClient := redisadapter.NewClient(cfg.Redis.Addr, cfg.Redis.Username, cfg.Redis.Password, cfg.Redis.DB)
 	defer func() {
-		if err := pinger.Close(); err != nil {
+		if err := redisClient.Close(); err != nil {
 			logger.Warn("close redis client failed", port.F("error", err))
 		}
 	}()
 
+	pinger := httpadapter.NewRedisPinger(redisClient)
+
+	publisher := asynqadapter.NewClient(cfg.Redis, registry)
+	defer func() {
+		if err := publisher.Close(); err != nil {
+			logger.Warn("close asynq client failed", port.F("error", err))
+		}
+	}()
+
+	idempotencyStore := redisadapter.NewIdempotencyStore(redisClient, cfg.Gateway.Idempotency.TTL)
+	enqueueTask := usecase.NewEnqueueTask(publisher, registry, idempotencyStore)
+
 	server := &http.Server{
 		Addr:              cfg.Gateway.ListenAddr,
-		Handler:           httpadapter.NewHandler(pinger, logger),
+		Handler:           httpadapter.NewServer(pinger, logger, enqueueTask, cfg.Gateway.Auth.Producers, cfg.Gateway.MaxPayloadBytes, cfg.Gateway.RateLimit),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -122,7 +142,40 @@ func runGateway(cfg config.Config, logger port.Logger) error {
 }
 
 // runWorker 启动 Worker 并在 SIGINT/SIGTERM 后优雅关闭。
+// 装配 email:send 和 http:post Handler 所需的出站适配器与业务幂等端口（Redis）。
 func runWorker(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, registry *task.Registry) error {
+	// Redis 客户端供 Gateway IdempotencyStore 和 BusinessIdempotency 共用（Worker 进程内只建一个连接池）。
+	redisClient := redisadapter.NewClient(cfg.Redis.Addr, cfg.Redis.Username, cfg.Redis.Password, cfg.Redis.DB)
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("close redis client failed", port.F("error", err))
+		}
+	}()
+
+	// 业务幂等端口（email:send + http:post 共用同一个 Store，通过 businessKey 前缀隔离）
+	bizIdempotency := redisadapter.NewBusinessIdempotencyStore(redisClient)
+
+	// ===== email:send Handler 装配 =====
+	smtpSender := smtpadapter.NewClient(cfg.Email)
+	emailHandler := handler.NewEmailHandler(smtpSender, bizIdempotency, cfg.Email.IdempotencyTTL, logger)
+	if registered := registry.RegisterHandler(task.TypeEmailSend, emailHandler.Handle); !registered {
+		return fmt.Errorf("worker: failed to register handler for %q (not found in registry)", task.TypeEmailSend)
+	}
+
+	// ===== http:post Handler 装配 =====
+	httpClient := httpclientadapter.NewClient(cfg.HTTPOutbound.Timeout)
+	httpPostHandler := handler.NewHTTPPostHandler(
+		httpClient,
+		bizIdempotency,
+		cfg.HTTPOutbound.IdempotencyTTL,
+		cfg.HTTPOutbound.AllowedSchemes,
+		cfg.HTTPOutbound.SSRFBlacklist,
+		logger,
+	)
+	if registered := registry.RegisterHandler(task.TypeHTTPPost, httpPostHandler.Handle); !registered {
+		return fmt.Errorf("worker: failed to register handler for %q (not found in registry)", task.TypeHTTPPost)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

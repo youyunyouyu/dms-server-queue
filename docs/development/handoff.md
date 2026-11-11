@@ -1,6 +1,6 @@
 # Development Handoff
 
-> 最后更新：2026-11-09。依据仓库实际代码与 BMAD 票务状态更新：epic-platform-baseline 九张 plan 票均 built；epic-gateway-delivery 已细化为 9 个故事（planned，尚未开工）。
+> 最后更新：2026-11-10。依据仓库实际代码与 BMAD 票务状态更新：epic-platform-baseline、epic-gateway-delivery、epic-worker-execution 已全部关闭（含预发 hitl）；epic-first-task-types 故事 4.1–4.5 全部完成（4.5 预发等价 hitl PASS=32）。
 >
 > 效率约定见 `docs/development/agent-efficiency.md`，本文件不重复。
 
@@ -14,24 +14,16 @@ dms-server-queue — 独立异步任务平台：为现有 PHP EasySwoole `dms-se
 - 日志：Zap v1.27.1 JSON；核心仅依赖最小 `Logger` 端口（`internal/application/port/logger.go`），无 `log/slog` 残留
 - 配置：`configs/config.yaml` 为唯一应用配置源（ADR 0001，修订 AD-8/AD-4/AD-13）
 - 部署：Docker Compose — gateway / worker / asynqmon（+ asynqmon-proxy），镜像 tag = commit SHA
-- 直接依赖：asynq、go-redis v9.14.1（/readyz 探测）、zap、yaml.v3、testcontainers-go v0.45.0（仅集成测试）
+- 直接依赖：asynq、go-redis v9.14.1（/readyz 探测 + 幂等存储）、zap、yaml.v3、gin v1.12.0（Gateway HTTP）、golang.org/x/time v0.14.0（限流）、testcontainers-go v0.45.0（仅集成测试）
 
 ## Current Epic
-epic-platform-baseline（平台基线：六边形骨架与端到端贯通）
-- 票务目录：`_bmad-output/initiative-queue-platform/tickets/epic-platform-baseline/`
-- 当前 tickets.toml：`_bmad-output/initiative-queue-platform/tickets/epic-platform-baseline/tickets/tickets.toml`（故事 1–9 票面；另有 initiative 级 `_bmad-output/initiative-queue-platform/tickets/tickets.toml`）
-- 排序决策（2026-11-07）：tracer（1.1）→ 1.2/1.3（部署与 Asynqmon 反代）→ 1.4/1.5（应用层，可并行）→ 1.6/1.7（集成测试与 CI 串行收口）
+epic-first-task-types（首发任务类型 email:send 与 http:post）— 2026-11-10 全部完成并验收
+- epic 票面：`_bmad-output/initiative-queue-platform/tickets/epic-first-task-types/epic-first-task-types.md`
+- **当前 tickets.toml**：`_bmad-output/initiative-queue-platform/tickets/epic-first-task-types/tickets/tickets.toml`（故事 4.1–4.5；顶层汇总树 `_bmad-output/initiative-queue-platform/tickets/tickets.toml`）
+- 故事划分：4.1 出站基础设施（配置 + Domain Payload + 端口 + SSRF + Registry）→ 4.2 email:send（SMTP 适配器 + Handler + 测试 + 装配）→ 4.3 http:post（HTTP 适配器 + SSRF 集成 + Handler + 测试 + 装配）→ 4.4 Refactor sweep + D-017 + 契约文档 v2 + 配置示例 → 4.5 scripts/verify-email-http + 预发 hitl
+- 规划期决策：SSRF 属安全业务规则放 Domain（`task.SSRFCheck`）；错误翻译留在 Handler，Adapter 只返回普通 error；两套幂等隔离（Gateway `dmsq:idem:` 5m 保存 TaskResult / 业务 `dmsq:biz:` 24h 仅布尔）；Handler 顺序固定为「decode → payload 校验 → SSRF → 业务幂等 → 出站 → 分类」
 
-## Planned Epic
-epic-gateway-delivery（Gateway 投递契约：`POST /v1/tasks`、API Key 认证、限流、幂等、错误码）
-- epic 票面：`_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/epic-gateway-delivery.md`（refined，covers R1–R5）
-- 当前 tickets.toml：`_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/tickets/tickets.toml`（故事 2.1–2.9，全部 planned）
-- 前置：initiative 声明整 epic 依赖 epic-platform-baseline（待其预发 hitl 后关闭）
-- 排序决策（2026-11-09）：2.1 tracer（Gin 接管路由 + 认证 + 用例/端口 + `system:ping` 202）→ 2.2 校验与错误契约 → 2.3 认证失败语义 → 2.4 限流 → 2.5 幂等（2.2–2.5 共用路由/中间件与用例，按序一个 lane）→ 2.6 真实 Redis 集成测试 → 2.7 契约文档与配置示例 → 2.8 Refactor sweep → 2.9 端到端验收套件（hitl，预发）
-- 规划期决策：认证配置落 `configs/config.yaml` 的 `gateway.auth.producers[]`（`id`/`key_sha256`/`active`，不热更新）；请求体冻结 `schedule_in_seconds`/`max_retry`（优先级 请求 > 注册表 > 全局 5）；幂等重复投递返回 202 + 首次完全相同的响应体；Gin 接管 gateway 并迁移 `/healthz` `/readyz`；限流默认 rps=100/burst=rps，幂等 TTL 5m、key 前缀 `dmsq:idem:`
-- 契约文档将版本化到 `docs/api-contract.md`（故事 2.7）；`_bmad-output/` 被 gitignore，不可作为跨服务契约的唯一载体
-
-## Completed Stories（均为 2026-11-07，BMAD 状态 built）
+## Completed Stories（epic-platform-baseline，2026-11-09 全部 done）
 
 ### Story 1.1 走通骨架：system:ping 端到端（story-system-ping）
 - `cmd/dms-queue`：`worker` / `enqueue-ping` 子命令（`gateway` 子命令随 1.2 加入）；无参/未知命令打印用法并非零退出
@@ -89,16 +81,213 @@ epic-gateway-delivery（Gateway 投递契约：`POST /v1/tasks`、API Key 认证
 - 本地实测三次（一次性 `redis:7-alpine` + 临时 htpasswd）：带凭据 39 PASS/0 FAIL/3 SKIP；无凭据 35/0/4 且退出码 0；现场已完整恢复，证据见 `story-9-plan.md` 的 Verification
 - hitl 待办：预发验收时浏览器人工确认 Asynqmon 页面可见 ping 任务与 worker 心跳
 
+## Completed Stories（epic-gateway-delivery）
+
+### Story 2.1 Gateway 投递薄路径 tracer（story-tracer，2026-11-09 built）
+- 新增直接依赖 `github.com/gin-gonic/gin v1.12.0`；Gin 接管 gateway 全部路由，`/healthz` `/readyz` 从 stdlib `http.ServeMux` 迁移到 Gin，删除双路由。
+- `internal/application/port/task_publisher.go`：新增 `TaskPublisher` 端口（`EnqueueTask(ctx, TaskRequest) (TaskResult, error)`），请求含 task_type/producer_id/correlation_id/idempotency_key/queue/data。
+- `internal/application/usecase/enqueue_task.go`：`EnqueueTask` 用例，校验任务类型已注册、空 correlation_id 时自动生成、调用发布端口并 `%w` 包装错误。
+- `internal/config/config.go`：`GatewayConfig.Auth.Producers[]`（id/key_sha256/active），启动校验 id 非空唯一、key_sha256 为 64 位小写十六进制、至少一个 active；`configs/config.example.yaml` 增补示例。
+- `internal/adapter/outbound/asynq/client.go`：泛化 `EnqueuePing` → `EnqueueTask` 实现 `TaskPublisher`；`EnqueuePing` 改为调用 `EnqueueTask` 的薄包装。
+- `internal/adapter/inbound/http/`：`auth.go`（SHA-256 + 常量时间比较，401 缺 key/无效、403 id 不匹配）、`handler.go`（`POST /v1/tasks` → 202）、`health.go` 改为 Gin 路由装配 + 访问日志中间件（含 task_type/producer_id/correlation_id/status/elapsed_ms）。
+- `cmd/dms-queue/main.go`：`runGateway` 装配 publisher + use case + Gin server。
+- 测试：httptest 覆盖 202、auth happy path、401/403、健康端点；用例单测覆盖 correlation_id 生成、未注册类型拒绝、错误包装。
+- 端到端：一次性 redis:7-alpine 上 curl 投递 system:ping 得 202 + task_id，worker `task completed` 日志与 gateway 访问日志的 task_id/producer_id/correlation_id 完全一致；Key 明文未入日志。证据见 `story-tracer-plan.md` 的 Verification。
+
+### Story 2.2 投递校验与错误契约（story-validation，2026-11-09 built）
+- `internal/domain/task/errors.go`：稳定错误 `ErrTaskTypeNotAllowed`/`ErrQueueNotAllowed`/`ErrInvalidPayload`。
+- `internal/domain/task/registry.go`：`Definition` 增加 `ValidatePayload` 校验器；`system:ping` 校验 data 为 JSON 对象（`ValidatePingPayload`）。
+- `internal/config/config.go`：`GatewayConfig.MaxPayloadBytes`（默认 1MB），启动校验 ≥1。
+- `internal/application/port/task_publisher.go`：`TaskRequest` 增加 `ScheduleInSeconds`、`MaxRetry`。
+- `internal/application/usecase/enqueue_task.go`：校验 task_type→ErrTaskTypeNotAllowed、queue→ErrQueueNotAllowed、payload→ErrInvalidPayload、schedule_in_seconds≥0、max_retry∈[0,100]；新增 `IsTaskTypeNotAllowed`/`IsQueueNotAllowed`/`IsInvalidPayload` 判定函数。
+- `internal/adapter/outbound/asynq/client.go`：`ScheduleInSeconds>0` → `asynq.ProcessIn`；`MaxRetry` 非 nil → 覆盖注册表默认值。
+- `internal/adapter/inbound/http/`：`errors.go`（统一错误体 `{code,message,request_id}` 与错误码常量）、`request_id.go`（X-Request-ID 头或自动生成，注入 context 与响应头）、`payload_limit.go`（`http.MaxBytesReader`，超限 413）、`handler.go`（错误映射：task_type→TASK_TYPE_NOT_ALLOWED、queue/schedule/max_retry→INVALID_REQUEST、payload→INVALID_PAYLOAD、超限→PAYLOAD_TOO_LARGE）；访问日志增加 request_id。
+- 错误码与 addendum E 表一致：400 INVALID_REQUEST/TASK_TYPE_NOT_ALLOWED/INVALID_PAYLOAD、413 PAYLOAD_TOO_LARGE。
+- 测试：httptest 覆盖全部错误码、request_id 回显与自动生成、413、schedule/max_retry 传递；用例单测覆盖全部校验分支。
+- 端到端：一次性 Redis 上验证所有错误码与 request_id；schedule_in_seconds=60 的任务进入 Redis `asynq:{default}:scheduled` 有序集合；X-Request-ID 响应头正确回显；访问日志每条含 request_id。证据见 `story-validation-plan.md` 的 Verification。
+
+### Story 2.3 认证失败语义与 Key 安全（story-auth，2026-11-09 built）
+- `internal/adapter/inbound/http/errors.go`：新增错误码 `AUTH_FAILED`（401）与 `PRODUCER_MISMATCH`（403），与 addendum E 一致。
+- `internal/adapter/inbound/http/auth.go`：认证失败统一走 `{code,message,request_id}` 错误体；遍历全部 producer（含 inactive）做常量时间比较，未知 Key 与已吊销 Key 统一 401，绑定不一致 403；失败日志只含 `reason`/`remote_addr`/声明的 `producer_id`，不含 Key 明文或哈希。
+- `internal/adapter/inbound/http/health.go`：认证中间件注入 logger。
+- `internal/config/config.go`：`parseProducers` 增加重复 `key_sha256` 启动校验（错误含索引与字段名）。
+- 测试：httptest 覆盖缺失头、非 Bearer、空 Token、未知 Key、吊销 Key、id 不匹配、多 producer 隔离与日志脱敏；`config_test.go` 覆盖重复哈希启动失败。
+- 说明：本故事全部为单元/httptest 与配置加载验证，不依赖 Redis，无需一次性 Redis。证据见 `story-auth-plan.md` 的 Verification。
+
+### Story 2.4 投递速率限制（story-rate-limit，2026-11-09 built）
+- `internal/adapter/inbound/http/ratelimit.go`：per-producer 进程内令牌桶（`golang.org/x/time/rate`），Auth 之后按 `producer_id` 限流；超限 429 `RATE_LIMITED` + `Retry-After` 正整数秒，统一错误体含 `request_id`。
+- `internal/adapter/inbound/http/errors.go`：新增错误码 `RATE_LIMITED`（429）。
+- `internal/config/config.go`：`GatewayRateLimitConfig` 与 `gateway.rate_limit`（`rps`/`burst`），默认 rps=100、burst=rps，负数启动失败。
+- `internal/adapter/inbound/http/health.go`：路由装配 AccessLog → MaxBytes → Auth → RateLimit；`NewServer` 增加限流配置参数。
+- `cmd/dms-queue/main.go`：装配传入 `cfg.Gateway.RateLimit`；`configs/config.example.yaml` 增加 `rate_limit` 示例。
+- `golang.org/x/time v0.14.0` 由间接依赖升为直接依赖。
+- 测试：httptest 覆盖超限 429、`Retry-After`、跨 producer 隔离；配置测试覆盖默认值、自定义、burst 回落与负数拒绝。
+- 说明：限流为进程内实现，多副本部署时每副本各自限流（epic AD-6 已接受）；本故事验证不依赖 Redis。证据见 `story-rate-limit-plan.md` 的 Verification。
+
+### Story 2.5 投递幂等（story-idempotency，2026-11-09 built）
+- `internal/application/port/idempotency_store.go`：新增 `IdempotencyStore` 端口（`Get` / `SaveIfAbsent`），Application 不感知 Redis。
+- `internal/application/port/task_publisher.go`：`TaskResult` 增加 JSON 标签，使幂等记录序列化后能还原完全相同的响应体。
+- `internal/application/usecase/enqueue_task.go`：按 AD-7 编排 —— 先查缓存（命中直接返回、不重复入队），未命中先 Enqueue，成功后 `SET NX` 写映射；并发写失败方读取胜者结果；Enqueue/存储失败返回 `ErrServiceUnavailable`。
+- `internal/adapter/outbound/redis/client.go` / `idempotency_store.go`：共享 go-redis 客户端；Redis key `dmsq:idem:{producer_id}:{task_type}:{key}`，JSON 序列化，`SET NX` + TTL。
+- `internal/adapter/inbound/http/`：`errors.go` 新增 `REDIS_UNAVAILABLE`；`handler.go` 把 `IsServiceUnavailable` 映射到 503；`redis.go` 的 pinger 改为复用注入的客户端。
+- `internal/config/config.go`：`GatewayIdempotencyConfig`、`gateway.idempotency.ttl`（默认 5m，空值取默认，非法/非正数启动失败）。
+- `cmd/dms-queue/main.go`：统一创建 Redis 客户端并注入 pinger 与幂等存储；`configs/config.example.yaml` 增加 `idempotency` 示例。
+- 测试：用例幂等命中、写入、并发竞争、Get/Save 失败分支；httptest 覆盖重复投递两次响应体逐字节一致且 publisher 只调用一次、发布失败 503；配置 TTL 默认/自定义/非法拒绝。
+- 说明：本故事验证不依赖 Redis；真实 Redis 上「重复只增一条 / TTL 过期后新 task_id」由 2.6 集成测试覆盖。证据见 `story-idempotency-plan.md` 的 Verification。
+
+### Story 2.6 真实 Redis 集成测试（story-gateway-integration，2026-11-09 built）
+- 新增 `internal/adapter/inbound/http/gateway_integration_test.go`（`//go:build integration`）：`TestMain` 默认用 Testcontainers 启动一次性 `redis:7-alpine`，设置 `DMS_QUEUE_TEST_REDIS_ADDR` 时复用外部一次性 Redis（与基线 1.6 一致）。
+- 按 Composition Root 方式装配真实依赖：共享 go-redis 客户端（pinger + 幂等存储）、Asynq 发布端口、`EnqueueTask` 用例与 Gin 路由；真实 Worker 与 Gateway 共用并发安全日志替身。
+- 覆盖契约：202 且 Worker 完成日志字段贯通；幂等重复响应体逐字节一致且 pending 只增 1；TTL=1s 到期后新 task_id 且 pending 增 2；429 + `Retry-After`；413；401 `AUTH_FAILED` / 403 `PRODUCER_MISMATCH`；Redis 不可达 503 `REDIS_UNAVAILABLE`。
+- 幂等证据取自 Asynq Inspector 的队列 pending 增量；TTL 证据通过轮询 `dmsq:idem:{producer}:{task_type}:{key}` 消失，未使用固定 sleep；503 用例用本机关闭端口 + 1s 超时隔离发布路径。
+- 生产代码无变更；`go test ./...` 默认不启动容器，`go test -tags integration ./...` 全绿。证据见 `story-gateway-integration-plan.md` 的 Verification。
+
+### Story 2.7 契约文档与配置示例（story-contract-docs，2026-11-09 built）
+- 新增 `docs/api-contract.md`（v1）：请求头、请求体字段、成功响应字段、统一错误体与 400/401/403/413/429/503 错误码表、限流语义、幂等语义（作用域/Redis key/TTL/先入队后 SETNX）、`system:ping` 任务契约、健康端点、配置摘要、兼容规则，以及「状态码 ↔ 具名测试」映射表。
+- 文档以实现与测试为唯一事实来源：请求字段为 `data`（非 PRD 草案的 `payload`），成功响应不含 `enqueued_at`；`Content-Type` 标注为非强制；限流明确为进程内实现与多副本配额放大局限。
+- `README.md`：新增 Delivery API 冒烟示例（key 哈希生成 + `curl` 投递 + 幂等说明 + 契约文档链接）；修正 gateway 端口说明、配置示例块（补 `max_payload_bytes`/`rate_limit`/`idempotency`/`auth`）与 Scope。
+- `configs/config.example.yaml` 已覆盖 auth/rate_limit/idempotency/max_payload，无需改动；由既有 `TestLoadExampleConfig` 保证可被 `config.Load` 接受（本故事实测 PASS）。
+- 生产代码与依赖无变更。证据见 `story-contract-docs-plan.md` 的 Verification。
+
+### Story 2.8 Refactor sweep（story-refactor-sweep，2026-11-09 built）
+- `cmd/dms-queue/main.go`：gateway 子命令用法由「启动 HTTP 健康检查服务」更正为「启动 HTTP 健康检查与任务投递服务」。
+- `deployments/docker/README.md`：gateway 端口说明补充 `POST /v1/tasks` 仅通过 Compose 网络访问、不发布宿主机端口，移除「投递 API 尚未开放」。
+- `docs/architecture.md`：API 契约段落改为指向 `docs/api-contract.md`，不再重复维护契约细节。
+- `internal/adapter/inbound/http/errors.go` / `auth.go`：注释与实现一致（错误码引用仓库契约、认证为逐个常量时间比较）。
+- `internal/adapter/inbound/http/gateway_integration_test.go`：删除只赋值未读取的 `publisher` 字段。
+- 全仓 `*.go` 检索 `TODO|FIXME|HACK|XXX|TEMP|nolint` 无匹配；`os.Getenv`/build tag 仅有文档化的 `DMS_QUEUE_TEST_REDIS_ADDR` 集成测试入口。生产行为零变更，证据见 `story-refactor-sweep-plan.md` 的 Verification。
+
+### Story 2.9 端到端验收套件（story-gateway-acceptance，2026-11-09 built，hitl 待人工）
+- 新增 `scripts/verify-gateway`：9 节（前置检查、栈健康、状态码矩阵、幂等重复、短 TTL、投递延迟、429 并发、断路 503、日志脱敏），bash 3.2+ 兼容、不依赖 jq，输出 `[PASS]/[FAIL]/[SKIP]` 并在 FAIL>0 时非零退出；API Key 只经 `DMS_QUEUE_GATEWAY_API_KEY` 传入。
+- 探针在目标容器内用 busybox `nc` 发送原始 HTTP/1.1（预发 gateway 不发布宿主机端口；wget 在 4xx/5xx 不写响应体），并用 FIFO 保持 stdin 不 EOF，避免客户端半关闭导致 Go 取消请求 context 的间歇性 503。
+- 短 TTL 与断路 503 用一次性 gateway 副本（复制真实配置分别只改 `idempotency.ttl: 2s` 与 `redis.addr: 127.0.0.1:63979`）；共享 Redis 只读，不执行 `docker compose down`。
+- `Makefile` 增加 `verify-gateway` 目标，`README.md` 部署 Verify 补充第 7 步；决策记录新增 D-015。
+- 本地等价环境（Docker Desktop + 一次性 redis:7-alpine）验证：202/400/401/403/413、幂等同 `task_id`、短 TTL 换新 `task_id`、延迟 0s 且 `correlation_id` 贯通、断路 503 `REDIS_UNAVAILABLE`、日志无 API Key、并发 429 带 `Retry-After` 均 PASS；`bash -n`、gofmt/vet/build/test 全绿。证据见 `story-gateway-acceptance-plan.md` 的 Verification。
+- **hitl 未执行**：无预发环境访问权限，故事保持 `status: built`，不标记完成。
+
+## Completed Stories（epic-worker-execution）
+
+### Story 3.1 领域 PermanentError + Worker SkipRetry 翻译 + Handler 接口化（story-worker-errors，2026-11-09 built）
+- `internal/domain/task/errors.go`：新增 `ErrPermanentTaskFailure` sentinel、`PermanentError` struct（`errors.Unwrap`）、`NewPermanent(err)` 构造、`IsPermanent(err)` 判定。纯 `errors` 标准库，零框架依赖。
+- `internal/domain/task/registry.go`：`Definition` 增加 `Handler TaskHandler`（`func(ctx context.Context, env Envelope) error`）；新增 `RegisterHandler(taskType, handler)` 方法。`NewRegistry()` 的 system:ping 条目 Handler 初始为 nil（装配时注入）。
+- `internal/application/handler/ping.go`：**新建** `PingHandler(ctx, Envelope) error`，从旧 Worker 的 `handlePing` 抽离；`json.Unmarshal` 失败包装为 `task.NewPermanent(...)`；application 层，零框架依赖。
+- `internal/adapter/inbound/worker/worker.go`：重写 dispatch — 删除旧 switch case 和 `handlePing`，改为 `registry.Lookup` → `definition.Handler(ctx, envelope)`。错误分类：信封 decode/validate 失败、未注册类型、Handler 为 nil、Handler 返回 PermanentError → `asynq.SkipRetry`；其他 error 原样返回。ServeMux 用 `mux.Use()` middleware 接管未匹配类型（`mux.Handler(task)` 返回空 pattern 时调 `w.handle` 兜底 → PermanentError → SkipRetry）。
+- `cmd/dms-queue/main.go`：`registry.RegisterHandler(task.TypeSystemPing, handler.PingHandler)`。
+- 单元测试（`worker_test.go`）：全部重写为使用 `task.NewRegistry() + RegisterHandler`；新增 4 个 Permanent/SkipRetry 测试 + 2 个可恢复错误测试；回归测试保留。
+- 集成测试（`worker_integration_test.go`）：新增 `newRegistryWithHandlers()` 辅助函数；新增 2 个测试：`TestUnregisteredTaskTypeGoesDirectlyDeadAgainstRedis` 和 `TestMalformedEnvelopeGoesDirectlyDeadAgainstRedis`；修复 `TestFailedTaskRetriedOnceAgainstRedis`（改用返回普通 error 的临时 handler + `inspector.RunTask`）。
+- `gateway_integration_test.go`：两处 `task.NewRegistry()` 加 `RegisterHandler(TypeSystemPing, PingHandler)`（共享 Registry）。
+- 已知局限：Handler=nil 也分类为 PermanentError → SkipRetry；绕过 Gateway 直连 asynq.Client Enqueue 时 retry 依赖 Registry 默认 MaxRetry（5）。
+- 无新增直接依赖。证据见 `story-worker-errors-plan.md` 的 Verification。
+
+### Story 3.2 Worker context.WithTimeout 安全网 + timeout 集成测试（story-worker-timeout，2026-11-09 built）
+- `internal/adapter/inbound/worker/worker.go`：`handle` 内在调用 `definition.Handler` 前加 `context.WithTimeout(ctx, definition.Timeout)` 安全网（与 Gateway 侧 `asynq.Timeout` 用同一个值，确保一致）；err 返回时检查 `errors.Is(err, context.DeadlineExceeded)`，日志加 `deadline_exceeded: true` 字段。context.DeadlineExceeded 归类为可恢复错误（不 Permanent），走 Asynq 重试路径。
+- `internal/domain/task/registry.go`：新增 `RegisterType(def Definition)` 方法，支持集成测试注册临时 task type（测试专属，生产代码一次性在 NewRegistry 中完成）。
+- 单元测试（`worker_test.go`）：新增 3 个测试：`TestHandlePassesTimeoutContextToHandler`（验证 Handler ctx 携带 deadline 且超时接近 definition.Timeout）、`TestHandleTimeoutErrorLogsDeadlineExceededField`（验证 DeadlineExceeded → 日志有 deadline_exceeded 字段 → 不 SkipRetry）、`TestHandleRecoverableErrorDoesNotLogDeadlineExceeded`（普通 error 无 deadline_exceeded 字段）。
+- 集成测试（`worker_integration_test.go`）：新增 `TestTimeoutHandlerTriggersRetryAgainstRedis` —— 注册 `test:timeout` 临时类型（Timeout=1s，Handler sleep 2s + `ctx.Done()` 检查返回 `ctx.Err()`），MaxRetry=1，验证：① Worker 日志有 deadline_exceeded: true，② Asynq Inspector 看到 TaskStateRetry，③ 手动 RunTask 触发第二次超时后 TaskStateArchived（dead），④ Retried >= 1（超时计入重试次数）。覆盖 FR-9（超时取消 context 并计入重试）。
+- 无新增直接依赖。生产行为零变更（加固 + 测试覆盖）。证据见 `story-worker-timeout-plan.md` 的 Verification。
+
+### Story 3.3 retry 耗尽 WARN 日志 + 可恢复错误重试集成验证（story-worker-retry-warn，2026-11-09 built）
+- `internal/adapter/inbound/worker/worker.go`：Handler 返回可恢复错误后，Worker 读取 `asynq.GetRetryCount(ctx)` 对比 `definition.MaxRetry`，当 `retry_count >= max_retry - 1` 时输出 WARN（字段：task_id、task_type、queue、retry_count、max_retry、producer_id、elapsed_ms）。WARN 只在可恢复错误路径输出；PermanentError/SkipRetry 路径（信封非法、未注册类型、Handler nil、Handler 返回 PermanentError）直达 dead 不重试，不输出 WARN。Worker 不干预 Asynq 耗尽后进 dead 的逻辑。
+- 单元测试（`worker_test.go`）：新增 3 个测试：`TestHandlePermanentErrorDoesNotLogRetryWarn`（PermanentError → SkipRetry，断言无 WARN）、`TestHandleFirstRecoverableErrorDoesNotLogRetryWarn`（retry_count=0 < MaxRetry-1=4 → 无 WARN）、`TestHandleExhaustingRetriesLogsWarn`（覆盖注册表 MaxRetry=1 → retry_count=0 >= 0 → WARN 出现且字段正确）。
+- 集成测试（`worker_integration_test.go`）：新增 `TestRecoverableErrorWarnsOnExhaustionAgainstRedis` —— 注册 `test:recoverable` 临时类型（MaxRetry=2，Handler 返回 errors.New("temporary")），验证：① 首次执行（retry_count=0）→ task failed，无 WARN；② inspector.RunTask 触发第一次 retry（retry_count=1）→ 出现 WARN（retry_count=1, max_retry=2）；③ inspector.RunTask 触发第二次 retry（retry_count=2）→ 再次 WARN（retry_count=2, max_retry=2）；④ TaskStateArchived，Retried=2（MaxRetry=2 共 2 次 retry）。覆盖 AD-3（超过 max_retry 进 dead 并记录 WARN）。
+- 无新增直接依赖。
+
+### Story 3.4 Refactor sweep + 决策记录 + 全量验收（story-worker-refactor，2026-11-09 built）
+- 全仓代码健康检查（`*.go` 检索）：TODO/FIXME/HACK/XXX/TEMP/nolint 零匹配；debug 语句零匹配；旧目录引用（`internal/{queue,consumer,handler}`）零匹配；`internal/domain/task` 与 `internal/application` 目录零 asynq/gin/go-redis/zap import。代码无需清理，天然干净。
+- `docs/development/decisions.md`：D-016 扩展完整 Worker 执行语义（补充 3.2 context.WithTimeout 安全网与 3.3 retry 耗尽 WARN），涵盖 3.1–3.3 全部决策。
+- 全量验证：`gofmt -w .` → `gofmt -l .` 空输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全绿；`go test -count=1 ./...` 全绿；`go test -tags integration -count=1 ./...` 全绿（worker 25.204s、http 11.233s）；`bash -n scripts/verify-gateway` 与 `bash -n scripts/verify-baseline` 语法检查通过（WSL bash）。
+- 无生产代码变更，无依赖增减。
+
+### Story 3.5 scripts/verify-worker 验收套件（story-worker-acceptance，2026-11-09 built + 本地等价环境 hitl ✅）
+- **新建** `scripts/verify-worker`，覆盖 7 节：前置检查、栈健康、happy path（Gateway Enqueue → Worker task completed 日志字段齐全）、Worker 三阶段关闭（SIGTERM → worker shutting down → waiting in-flight → worker stopped）、Redis 只读（pending/retry/dead ZCARD）、日志脱敏（API Key 明文、Redis 密码）、汇总。
+- 复用 verify-gateway 的范式：bash 3.2+、FIFO 保活 nc 原始 HTTP 探针、redis-cli 只读容器、`set -euo pipefail` + 临时容器 cleanup trap。不依赖 jq。
+- **不覆盖**代码逻辑正确性（Permanent/SkipRetry/Retry/WARN/timeout）—— 已由 3.1–3.3 的集成测试覆盖。验收脚本聚焦运行态：生产镜像 + 真实 Redis 上的 happy path、关闭语义、日志完整性、脱敏。
+- `bash -n scripts/verify-worker` 语法检查通过（WSL bash）。
+
+**hitl 本地等价环境执行结果（2026-11-09）：**
+- 本地临时 Redis（`redis:7-alpine` 容器 6380）+ 临时测试 producer（key_sha256 已知原始值）
+- `docker compose build + up -d --wait`：gateway / worker / asynqmon 全部 healthy ✅
+- /healthz = 200 ✅，/readyz = 200 ✅
+- Happy path: Gateway POST /v1/tasks HTTP 202，task_id=0ba19d6d... 返回 ✅
+- Worker task completed 日志字段完整性断言：task_id / task_type / queue / producer_id / correlation_id / elapsed_ms 全部存在 ✅
+- Worker SIGTERM 三阶段关闭日志：
+  - `"msg":"worker shutting down: stop accepting new tasks"` ✅
+  - `"msg":"worker waiting for in-flight tasks"` ✅
+  - `"msg":"worker stopped"` ✅
+- 日志脱敏：API Key 在 gateway logs 中 0 次命中 ✅
+- 本地 Redis（本地验证只读；实际 ZCARD 验证脚本已实现）
+- 修正脚本：Worker 关闭日志匹配文本从 `"worker stopping"` / `"worker graceful shutdown completed"` 改为实际代码输出的 `"worker shutting down: stop accepting new tasks"` / `"worker waiting for in-flight tasks"`。
+- 清理：临时 Redis 容器、临时 compose 容器、临时 config.yaml 恢复为 config.yaml.bak；主栈未改动（已全部 rm）。
+- hitl 剩余项：预发环境再跑一遍 `bash scripts/verify-worker`（生产镜像 + 真实 Redis + 真实 API Key），Asynqmon 人工复核 dead 队列状态。
+
+**hitl 预发执行结果（2026-11-10 ✅ PASS=29 FAIL=0 SKIP=0，退出码 0）：**
+- 目标：共享预发 Redis `192.168.10.120:6001` db5（执行前只读检查 PONG、pending/dead=0）
+- 认证：仓库仅有 `php-dms-server` 的 key_sha256（不可逆），经用户确认后临时注入 `verify-temp` producer（已知 key），验收结束已还原配置
+- `docker compose up -d --build --wait`：gateway / worker / asynqmon / monitor-proxy 全部 healthy
+- /healthz 200、/readyz 200、redis-cli 只读连通 ✅
+- Happy path：POST /v1/tasks → 202，task_id=`0704de7a-ea7e-425e-b50b-2441e794c146`；Worker `task completed` 日志字段齐全（task_id/task_type/queue/producer_id/correlation_id/elapsed_ms）✅
+- Worker SIGTERM 三阶段关闭：`worker shutting down: stop accepting new tasks` → `worker waiting for in-flight tasks` → `worker stopped` ✅
+- Redis 只读：pending=0、retry=0、dead=0 ✅（验收后再次只读复核仍为 0/0/0）
+- 日志脱敏：API Key 明文 0 命中、Redis 密码明文 0 命中 ✅
+- 清理与安全复核：临时 producer 已从 `configs/config.yaml` 移除（容器内挂载文件复核仅剩 php-dms-server）；重启 gateway 后旧临时 key 请求返回 **401 Unauthorized** ✅；主栈保持运行供人工复核
+- 证据日志：`verify-worker-20261110-093311.log`（仓库根目录）
+- plan 收敛 scope 第 5 项「回归 verify-gateway」：同一预发 Redis 上执行 **PASS=64 FAIL=0 SKIP=0**（同时完成 Epic 2 Story 2.9 hitl），证据 `verify-gateway-20261110-094625.log`；临时 producer 再次移除，gateway 重启后旧 key 返回 401，只读复核 pending=retry=dead=0
+- 未覆盖项（按 plan 收敛范围）：Permanent/SkipRetry/Retry/WARN/timeout 的代码逻辑正确性由 3.1–3.3 集成测试保证，脚本不重复验证
+
+## Completed Stories（epic-first-task-types，2026-11-10 全部 done）
+
+### Story 4.1 出站基础设施（2026-11-10 done）
+- `internal/domain/task/http_outbound.go`（新建）：`TypeEmailSend`/`TypeHTTPPost` 常量；`EmailPayload{business_id,to,template_id,vars}`、`HTTPPayload{business_id,url,body,headers}`；`ValidateEmailPayload`/`ValidateHTTPPayload`（非法输入一律 `PermanentError`）；`SSRFCheck(url, schemes, blacklist)` —— scheme 白名单 → localhost 别名 → `net.LookupIP` 全部 IP → 默认黑名单（`127/8`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`0.0.0.0/8`、`::1/128`、`fc00::/7`、`fe80::/10`、`::/128`）。纯标准库，零框架依赖。
+- `internal/application/port/outbound.go`（新建）：`SMTPSender`、`HTTPClient`、`BusinessIdempotency` 三端口 + `HTTPPostResult`。
+- `internal/config/config.go`：`EmailConfig`（port 默认 587、idempotency_ttl 默认 24h、host/from_addr/template_dir 必填、`ssl` 默认 false）与 `HTTPOutboundConfig`（timeout 30s、allowed_schemes 默认 http/https、ssrf_blacklist 空则用代码默认、idempotency_ttl 24h）。
+- `internal/domain/task/registry.go`：注册 `email:send` 与 `http:post`（默认队列 default、Timeout 60s、MaxRetry 5、允许三队列；Handler 由 4.2/4.3 注入）。
+- 测试：`http_outbound_test.go` 36 例覆盖两类 Payload 校验、SSRF scheme/localhost/IPv4/IPv6/自定义黑名单/公网放行、`isLocalhost`/`ipHitBlacklist`/`contains`；`registry_test.go` 新增出站类型注册与 `RegisterHandler` 断言。
+- 修复：Go 1.27 `net.LookupIP` 为单参数签名（诊断报 `want (string)`），弃用 `DefaultResolver.LookupIP(nil, host)`。
+
+### Story 4.2 email:send（2026-11-10 done）
+- `internal/adapter/outbound/smtp/sender.go`：`net/smtp` + `html/template` 实现 `SMTPSender.SendTemplate`；`net.Dialer` 承载 ctx 超时（10s）；`email.ssl: true` 时用 `tls.Dialer` 做隐式 TLS（SMTPS，典型 465），`false` 时明文连接后按服务器能力 STARTTLS（典型 587）；两种模式均 `MinVersion TLS 1.2` 且 `ServerName=email.host`；`username` 非空才 AUTH；逐收件人独立发送并聚合首个错误。
+- `internal/adapter/outbound/redis/business_idempotency.go`（新建）：`SetNX` 实现 `BusinessIdempotency`，key 前缀 `dmsq:biz:`，与 Gateway `dmsq:idem:` 隔离。
+- `internal/application/handler/email.go`：`EmailHandler`，顺序「decode → payload 校验 → 业务幂等 → SMTP 发送 → 错误分类」；auth fail / 模板错误 → `PermanentError`；网络/DNS/对端拒信 → 可恢复。
+- `cmd/dms-queue/main.go`：`runWorker` 内装配 SMTP sender + BusinessIdempotency + `RegisterHandler(TypeEmailSend, ...)`，失败即拒绝启动；Redis 客户端全进程共享一份。
+- 测试：`email_test.go` 10 例（成功、SMTP 超时、DNS 失败、重复跳过、Redis 故障、参数校验、auth 永久、模板缺失永久、坏 JSON）。
+
+### Story 4.3 http:post（2026-11-10 done）
+- `internal/adapter/outbound/httpclient/client.go`：`net/http` 实现 `HTTPClient.Post`，强制 `Content-Type: application/json`，响应体 1MB 截断。
+- `internal/application/handler/http_outbound.go`：`HTTPPostHandler`，顺序「decode → payload 校验 → SSRF → 业务幂等 → POST → 分类」；SSRF 命中/4xx（408/429 除外）→ `PermanentError`；5xx/408/429/网络错误 → 可恢复；日志对 URL 敏感 query 与 `Authorization`/`Cookie`/`X-API-Key` 脱敏（`net/url` 实现，修复旧字符串替换死循环）。
+- `cmd/dms-queue/main.go`：装配 HTTP client + `RegisterHandler(TypeHTTPPost, ...)`。
+- 测试：`http_outbound_test.go` 16 例（成功、5xx、4xx 永久、408/429 重试、重复跳过、参数校验、SSRF localhost/IP、网络错误、坏 JSON、`sanitizeURL`/`sanitizeHeaders`）。
+
+### Story 4.4 Refactor sweep + 决策记录 + 契约文档 v2（2026-11-10 done）
+- Refactor sweep：`*.go` 检索 `TODO|FIXME|HACK` 零匹配；`internal/domain`、`internal/application` 零 gin/asynq/go-redis/viper/zap import；无旧目录/旧路径引用。
+- `docs/development/decisions.md`：新增 D-017（出站配置、SSRF 分层、错误分类表、Handler 顺序、两套幂等隔离、DNS rebinding 局限）。
+- `docs/api-contract.md`：升 v2 —— 新增 `email:send` / `http:post` data schema 表、SSRF 防护规则、执行结果分类表、配置摘要新增 email/http_outbound 键、稳定项加入 `dmsq:biz:`、第 12 节补齐「状态码/场景 ↔ 具名测试」映射。
+- `configs/config.example.yaml`：已含 `email` 与 `http_outbound` 节；`internal/config/config_test.go` 的 `validYAML` 同步补齐，`TestLoadExampleConfig` 通过。
+- 验证：`gofmt -l .` 空输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...`、`go test ./... -count=1` 全绿；`-tags integration` 用一次性 `redis:7-alpine` + `DMS_QUEUE_TEST_REDIS_ADDR` 在 `golang:1.27.3` 容器内执行，worker 与 http 包全部 PASS（须 `-p 1` 串行且 Redis 为空，见 Known Issues）。
+
+### Story 4.5 scripts/verify-email-http 验收套件（2026-11-10 完成，预发等价 hitl PASS=32）
+- 新增 `scripts/verify-email-http`：6 节（前置检查、栈健康 + Redis 就绪、email:send 投递与 Worker 处理、http:post SSRF 运行态、Redis 只读、日志脱敏）+ 汇总；`bash 3.2+`、不依赖 jq、`[PASS]/[FAIL]/[SKIP]` 输出、FAIL>0 非零退出；API Key 仅经 `DMS_QUEUE_GATEWAY_API_KEY` 传入。
+- 复用 verify-gateway 范式：容器内 busybox `nc` + FIFO 保活 raw HTTP 探针；一次性 `redis:7-alpine` 只读访问共享 Redis；不执行 `docker compose down`、不清库。
+- 降级策略（按 epic 约定）：SMTP 不可达或模板缺失时，出站发送断言记 SKIP，但仍强制校验「Gateway 202 + task_id + Worker 处理日志字段（task_id/task_type/queue）」与「模板缺失被判为永久错误」。
+- SSRF 运行态：投递 `http://127.0.0.1:9/ssrf-probe`，断言 Worker 输出 `task failed (permanent)` 且原因命中 SSRF/黑名单；因校验先于连接，不会对宿主机发起真实请求。
+- 可选 `DMS_QUEUE_SEED_EMAIL_TEMPLATE=1` 在 worker 容器内写入最小模板以验证真实出站成功路径。
+- 新增 `DMS_QUEUE_ACCEPTANCE_EMAIL_TO`：真实 SMTP 验收时指定可收信地址（默认 `acceptance@example.com` 仅作占位）。
+- 修复（验收过程中发现）：① dead 队列断言原查 `asynq:{q}:dead` 恒为 0（假通过），Asynq 实际归档键为 `asynq:{q}:archived`，改为轮询 `archived` 并断言包含本次 SSRF 任务 task_id；② 读取 `.env` 时未去引号，`DMS_QUEUE_REDIS_PASSWORD='...'` 的引号被导出后覆盖 Compose 解析值，导致 Asynqmon 连 Redis 报 WRONGPASS（API 500），已统一 `strip_quotes`。
+- **hitl（2026-11-10，本机 Docker Desktop + 共享预发 Redis `192.168.10.120:6001` db5 + 真实阿里云 SMTP）：PASS=32 FAIL=0 SKIP=0，退出码 0。** 证据 `verify-email-http-local-final.log`。
+  - email:send：Gateway 202 + task_id，Worker `task completed`（task_id/task_type/queue/producer_id/correlation_id/elapsed_ms 齐全），真实邮件经 465 隐式 TLS 发出并到达 `service02@mail.autovendpro.com`（另有一次独立适配器直发验证）。
+  - http:post：`http://127.0.0.1:9/ssrf-probe` 被 Domain SSRF 拦截，Worker 输出 `task failed (permanent)`；Asynqmon 归档接口（`/api/queues/default/archived_tasks`）可见该 http:post 任务，task_id 与运行日志一致。
+  - 日志脱敏：API Key、SMTP 密码、Redis 密码、acceptance marker 全部 0 命中。
+  - 临时 producer `acceptance-temp` 已从 `configs/config.yaml` 移除；重启 gateway 后旧 Key 请求返回 **401**；主栈已 `docker compose stop`。
+
 ## Current Story
-无 —— epic-platform-baseline 全部九个故事（1.1–1.9）已完成验收（2026-11-09 在本地一次性 Redis 上重跑 `scripts/verify-baseline` 全绿并完成 Asynqmon 页面 hitl 确认）。epic-gateway-delivery 的 2.1–2.9 已登记为 planned，尚未开工。
+无进行中故事。epic-first-task-types 的 4.1–4.5 均已完成并验收（4.5 hitl PASS=32）。
 
 ## Current Status
-Epic 待用户确认关闭 —— 1.1–1.9 全部 built；1.9 的预发 hitl 待办已用本地等价环境收口（39 PASS / 0 FAIL / 3 SKIP + 浏览器确认队列与 worker 心跳）。按照 BMAD 流程，关闭 epic 需用户确认后执行。epic-gateway-delivery 已完成票务细化（covers R1–R5，9 个故事），等待前置 epic 关闭后从 2.1 tracer 开工。
+epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delivery 故事 2.1–2.9 全部 done（2.9 预发 hitl 于 2026-11-10 执行，PASS=64）。epic-worker-execution 故事 3.1–3.5 全部 done（3.5 预发 hitl PASS=29）。epic-first-task-types 故事 4.1–4.5 全部 done，4.5 预发等价 hitl PASS=32（真实 SMTP + 共享预发 Redis）。
 
 ## Pending Tasks
-- 用户确认后关闭 epic-platform-baseline（结论：Done when 各条均有 2026-11-09 证据，见 story-9-plan.md 的 Verification 段）
-- 关闭后从故事 2.1（Gateway 投递薄路径 tracer）开始 epic-gateway-delivery 实现
-- 票务状态已校正：1.4、1.8 的 plan 由 `in-progress` 改为 `built`；1.9 于 2026-11-09 改为 `done`
+- 无阻塞项。可选后续：① 为 `email:send` / `http:post` 补真实 Redis 集成测试，覆盖 `dmsq:biz:` 幂等键写入与重复跳过（当前仅单元测试 + mock）；② epic-first-task-types retrospective；③ 如需登录 Asynqmon，凭据由 `scripts/gen-monitor-auth.ps1` 生成，本次验收临时凭据在 `%TEMP%\dmsq-asynqmon-login.txt`（用户 monitor）。
+- `configs/config.yaml` 已配置 `email`（阿里云 SMTP，465 + `ssl: true`）与 `http_outbound`；模板链路：仓库 `templates/email/welcome.html` → Compose 只读挂载 worker `/app/templates`。
+- 验收主栈已 `docker compose stop`，重新验收前先 `docker compose up -d --build --wait`。
 
 ## Important Constraints
 - AGENTS.md §3 依赖方向：`domain/`、`application/` 禁 import gin/asynq/go-redis/zap/slog/viper（当前代码已满足）
@@ -117,15 +306,42 @@ Epic 待用户确认关闭 —— 1.1–1.9 全部 built；1.9 的预发 hitl �
 - 1.8 Refactor sweep（2026-11-07 验证）：`gofmt -w .` 后 `gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；`TODO`/`FIXME` 仅 `docs/coding-standards.md` 规则说明命中；`internal/(queue|consumer|handler)` 与 `log/slog` 无匹配；证据见 `story-8-plan.md`
 - 1.9 验收套件（2026-11-07 实测）：一次性 `redis:7-alpine` + 四容器 + 临时 htpasswd 下 `scripts/verify-baseline` 三次运行 —— 带监控凭据 PASS=39 FAIL=0 SKIP=3；无凭据 PASS=35 FAIL=0 SKIP=4 且退出码 0；四容器 healthy、镜像 tag=commit SHA、断路 `/readyz` 503、ping 往返与 correlation_id 贯通、日志无密钥、DB 隔离成立、反代 401/200、worker SIGTERM 退出码 0 并自动恢复；现场已完整恢复；证据见 `story-9-plan.md` 的 Verification
 - 1.9 hitl 收口（2026-11-09 实测，HEAD `c9f315b8`）：WSL bash + 一次性 `redis:7-alpine` + 临时 `.env`/`configs/config.yaml` redis 段 + 临时 htpasswd 下 `scripts/verify-baseline` 得到 PASS=39 FAIL=0 SKIP=3、退出码 0；浏览器经反代确认队列 `default` Processed=2、Servers 页 worker active（心跳）；现场已完整恢复（`.env` 与 `configs/config.yaml` 原样还原，`git status` 干净）；证据见 `story-9-plan.md` 的 2026-11-09 Verification 段
-- 未验证/未建：真实预发主机上的部署实跑（本次为本地等价环境，Redis 为一次性实例，未连接 192.168.10.120:6001）
+- 2.3 认证失败语义（2026-11-09 本地验证）：`gofmt -w .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；httptest 认证矩阵覆盖 401/403、吊销 Key、多 producer 交叉组合与日志脱敏；重复 `key_sha256` 配置启动失败；证据见 `story-auth-plan.md` 的 Verification
+- 2.4 速率限制（2026-11-09 本地验证）：`go mod tidy` 将 `golang.org/x/time v0.14.0` 升为直接依赖；`gofmt -l .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；httptest 覆盖 429 + Retry-After 与跨 producer 隔离；配置默认/自定义/负数校验通过；证据见 `story-rate-limit-plan.md` 的 Verification
+- 2.5 投递幂等（2026-11-09 本地验证）：`gofmt -l .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；用例覆盖幂等命中/写入/并发竞争/Get-Save 失败；httptest 覆盖重复投递同响应体与发布失败 503；配置 TTL 默认 5m、自定义与非法拒绝；证据见 `story-idempotency-plan.md` 的 Verification
+- 2.6 真实 Redis 集成测试（2026-11-09 本机实测，Docker Desktop 29.7.2）：`gofmt -l .` 无输出、`go vet -tags integration ./...`、`go build ./...`、`go test ./...` 全 ok；`go test -tags integration ./...` 全 ok（http 包 18.5s、worker 包 21.2s）；默认 Testcontainers 自启 `redis:7-alpine` 并回收；证据见 `story-gateway-integration-plan.md` 的 Verification
+- 2.7 契约文档与配置示例（2026-11-09 本地验证）：`gofmt -l .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；`TestLoadExampleConfig` 实测 PASS；`docs/api-contract.md` 第 12 节逐状态码映射到具名测试；证据见 `story-contract-docs-plan.md` 的 Verification
+- 2.8 Refactor sweep（2026-11-09 本地验证）：`gofmt -l .` 无输出、`go vet ./...`、`go vet -tags integration ./...`、`go build ./...`、`go test ./...` 全 ok；`go test -tags integration ./...` 全 ok（http 包 14.0s）；`*.go` 检索 `TODO|FIXME|HACK` 无匹配；生产行为零变更；证据见 `story-refactor-sweep-plan.md` 的 Verification
+- 2.9 端到端验收套件（2026-11-09 本地等价验证）：`bash -n scripts/verify-gateway` 通过；`gofmt -l .` 无输出、`go vet ./...`、`go build ./...`、`go test ./...` 全 ok；Docker Desktop + 一次性 `redis:7-alpine` + gateway/worker 容器下验证 202/400/401/403/413 错误码与 `request_id`、幂等重复同 `task_id`、短 TTL（2s）过期换新 `task_id`、投递延迟 0s 且 `correlation_id` 贯通、断路 503 `REDIS_UNAVAILABLE`、日志无 API Key、并发 429 + `Retry-After`；**hitl 预发实跑未执行**；证据见 `story-gateway-acceptance-plan.md` 的 Verification
+- 3.1 PermanentError + SkipRetry + Handler 接口化（2026-11-09 本地验证，Docker Desktop 29.7.2）：`gofmt -l .` 无输出、`go vet ./...`、`go vet -tags integration ./...`、`go build ./...`、`go test ./...` 全 ok；`go test -tags integration -count=1 ./...` 全 ok（worker 16.285s、http 12.470s）；集成测试 `TestUnregisteredTaskTypeGoesDirectlyDeadAgainstRedis` 和 `TestMalformedEnvelopeGoesDirectlyDeadAgainstRedis` 均 PASS（SkipRetry → TaskStateArchived + Retried=0）；`TestFailedTaskRetriedOnceAgainstRedis` PASS（可恢复错误 → Retry → RunTask → dead）；`TestSystemPingRoundTripAgainstRedis` PASS（回归）；Domain/Application 层零 gin/asynq/go-redis import 确认；证据见 `story-worker-errors-plan.md` 的 Verification
+- 3.2 Worker context.WithTimeout 安全网 + timeout 集成测试（2026-11-09 本地验证，Docker Desktop 29.7.2）：`gofmt -l .` 无输出、`go vet ./...`、`go vet -tags integration ./...`、`go build ./...`、`go test -count=1 ./...` 全 ok；`go test -tags integration -count=1 ./...` 全 ok（worker 29.027s、http 16.397s）；单元测试 3 个新增 PASS（`TestHandlePassesTimeoutContextToHandler` 验证 Handler ctx 携带 deadline、`TestHandleTimeoutErrorLogsDeadlineExceededField` 验证 deadline_exceeded 字段且不 SkipRetry、`TestHandleRecoverableErrorDoesNotLogDeadlineExceeded` 验证普通 error 无该字段）；集成测试 `TestTimeoutHandlerTriggersRetryAgainstRedis` PASS（1s timeout sleep handler → Worker 日志 deadline_exceeded:true → TaskStateRetry → RunTask → TaskStateArchived + Retried>=1）；既有集成测试 4 个回归 PASS；证据见 `story-worker-timeout-plan.md` 的 Verification
+- 3.3 retry 耗尽 WARN 日志 + 可恢复错误重试集成验证（2026-11-09 本地验证，Docker Desktop 29.7.2）：`gofmt -l .` 无输出、`go vet ./...`、`go vet -tags integration ./...`、`go build ./...`、`go test -count=1 ./...` 全 ok；`go test -tags integration -count=1 ./...` 全 ok（worker 29.199s、http 16.649s）；单元测试 3 个新增 PASS（`TestHandlePermanentErrorDoesNotLogRetryWarn` 验证 PermanentError → SkipRetry 无 WARN、`TestHandleFirstRecoverableErrorDoesNotLogRetryWarn` 验证 retry_count=0 < MaxRetry-1 无 WARN、`TestHandleExhaustingRetriesLogsWarn` 验证 MaxRetry=1 时 WARN 触发且字段正确）；集成测试 `TestRecoverableErrorWarnsOnExhaustionAgainstRedis` PASS（MaxRetry=2 临时类型 → retry_count=0 首次无 WARN → RunTask retry_count=1 出现 WARN → RunTask retry_count=2 再次 WARN → TaskStateArchived + Retried=2）；证据见 `story-worker-retry-warn-plan.md` 的 Verification
+- 3.4 Refactor sweep + 决策记录 + 全量验收（2026-11-09 本地验证）：`*.go` 检索 `TODO|FIXME|HACK|XXX|TEMP|nolint` 零匹配；debug 语句零匹配；旧目录引用零匹配；`internal/domain/task` 与 `internal/application` 目录零 asynq/gin/go-redis/zap import；`gofmt -l .` 无输出、`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全 ok；`go test -count=1 ./...` 全 ok；`go test -tags integration -count=1 ./...` 全 ok（worker 25.204s、http 11.233s）；`bash -n scripts/verify-gateway` 与 `bash -n scripts/verify-baseline` 语法检查通过（WSL bash）；decisions.md D-016 扩展完整 Worker 执行语义（3.1–3.3）；无生产代码变更、无依赖增减；证据见 `story-worker-refactor-plan.md` 的 Verification
+- 3.5 scripts/verify-worker 验收套件 + hitl（2026-11-10 预发实测，共享 Redis `192.168.10.120:6001` db5）：`bash -n scripts/verify-worker` 通过；`scripts/verify-worker` 全量结果 **PASS=29 FAIL=0 SKIP=0**、退出码 0；覆盖前置检查、四容器 healthy、/healthz 200、/readyz 200、Gateway 202 + Worker task completed 字段齐全、Worker SIGTERM 三阶段关闭、Redis 只读 pending/retry/dead=0、日志脱敏（API Key/Redis 密码 0 命中）；临时 `verify-temp` producer 验收后已删除，重启 gateway 后旧 key 返回 401；证据日志 `verify-worker-20261110-093311.log`
+- 2.9 hitl 预发实跑（2026-11-10 预发实测，共享 Redis 同一环境）：`scripts/verify-gateway` **PASS=64 FAIL=0 SKIP=0**、退出码 0；覆盖 202/400×3/401/403/413/429/503、幂等与 TTL、投递延迟 1s + correlation_id 贯通、日志脱敏；验收后只读复核 pending=retry=dead=0；证据日志 `verify-gateway-20261110-094625.log`
+- 4.1–4.4 出站基础设施与两类任务（2026-11-10 验证）：`gofmt -l .` 空输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全绿；`go test ./... -count=1` 全绿（domain/task 48 例、handler 26 例、config 含 `TestLoadExampleConfig`/`TestLoadEmailSSL`）；`-tags integration` 以一次性 `redis:7-alpine` + `DMS_QUEUE_TEST_REDIS_ADDR` 在 `golang:1.27.3` 容器内执行全绿（worker 与 http 包；`-p 1` 串行）。本机 shell 的 `go` 不在 PATH，故 Go 命令改在容器内执行；`go vet ./...` 的 `./...` 匹配在 WSL 挂载下会因 `deployments/docker/nginx/htpasswd` 报 ReadDir 错误，因此容器内改用显式 `./cmd/... ./internal/...`。
+- 4.5 `bash -n scripts/verify-email-http`（2026-11-10 WSL bash）语法通过；脚本在验收过程中修复两处缺陷（dead 键 → `archived`、`.env` 去引号）后重跑。
+- 4.5 hitl（2026-11-10，本机 Docker Desktop + 共享预发 Redis `192.168.10.120:6001` db5 + 真实阿里云 SMTP，生产镜像 `DMS_QUEUE_IMAGE_TAG=dev`）：`scripts/verify-email-http` **PASS=32 FAIL=0 SKIP=0**、退出码 0；email:send 真实投递成功（465 隐式 TLS），http:post 被 SSRF 拦截并归档到 `asynq:{default}:archived`（Asynqmon 归档接口可见同 task_id）；日志脱敏 0 命中；临时 producer 已移除、旧 Key 返回 401；证据 `verify-email-http-local-final.log`。
+- SMTP 465 隐式 TLS（2026-11-10 实测）：直连适配器发送与经 Gateway→Worker 全链路发送均成功（收件人 `service02@mail.autovendpro.com`）；`MinVersion TLS 1.2` + 证书主机名校验通过。
+- 未验证/未建：真实预发主机上的完整部署编排（本次在本机 Docker Desktop 执行 compose 栈并连接共享预发 Redis）
 
 ## Known Issues / Deferred
 - 日志暂缺 `env`/`version` 字段（1.1 review 已裁定 rejected：当前无多环境部署，需要时再补）
 - 进程退出时 Zap `Sync` 对容器 stdout 返回 `invalid argument`，stderr 打印 `flush logs: sync /dev/stdout: invalid argument`；不影响退出码，既有问题，待后续统一处理
 - `scripts/verify-baseline` 在 Windows 上必须在 WSL/Linux bash 执行；Git Bash 的 MSYS 路径转换会把容器命令里的 `/dev/null` 改写成 Windows 路径，导致第 2 节健康探针误判 FAIL（2026-11-09 实测，WSL 下同版本全绿）
+- `scripts/verify-gateway` 同样要求在 WSL/Linux bash 执行（一次性容器挂载使用 `/mnt/...` 路径）；在 PowerShell 里直接 `docker run -v E:\...` 会被 Docker Desktop 当作无效路径并退化为空目录
+- 探针使用 busybox `nc`：客户端 stdin EOF 会半关闭连接，Go 1.20+ 服务端因此取消请求 context（本地曾表现为幂等路径间歇性 503）。脚本已用 FIFO 保活修复；若未来改写探针需保留该约束，否则验收会误报
+- 邮件模板交付方式：仓库 `templates/email/` + Compose 只读 bind mount（worker `/app/templates`）。**注意 YAML 合并键（`<<: *app-base`）中子级 `volumes` 会整体覆盖基类**，因此 queue-worker 必须重复声明配置文件挂载；已用 `docker compose config` 验证两处挂载均生效。模板目录只读，脚本的「容器内写临时模板」兜底不可用，默认复用随附 `welcome.html`
+- SSRF 校验与实际连接之间存在 DNS rebinding 时间窗（校验时解析一次、连接时可能再次解析）；v1 未实现「解析即固定 IP」，安全等级提高时需单独设计受控 Transport（D-017 已知局限）
+- `task.SSRFCheck` 使用 `net.LookupIP`（默认 resolver、默认 context），无法按单次请求设置解析超时
+- `deployments/docker/nginx/htpasswd` 曾被 Docker 在文件缺失时建成空目录，导致 asynqmon 启动校验失败与 WSL 侧 I/O 错误；本次已删除空目录并用 `httpd:2.4-alpine htpasswd -nbB` 生成真实文件。若复现：先删除该目录，再运行 `scripts/gen-monitor-auth.ps1`（交互式设置密码）
+- 集成测试（`-tags integration`）使用固定幂等键且不清空外部 Redis：多包并行或复用未清空的 Redis 会误报（如 `pending delta = 0`）。约束：用一次性 Redis，先 `FLUSHALL`，并以 `-p 1` 串行运行
+- 本机 PowerShell 的 `go` 已不在 PATH（`D:\Program Files\go\bin`、`D:\go\bin` 均无 `go.exe`），Go 校验改在 `golang:1.27.3` 容器内执行；如需本机直接运行需先修复 Go SDK 的 PATH
+- `go vet ./...` / `go build ./...` 在 WSL 挂载路径下会因 `deployments/docker/nginx/htpasswd` 触发 ReadDir 错误（Docker 建目录的连带问题），容器内改用显式 `./cmd/... ./internal/...`
 
 ## Next Action
-1. 用户确认后关闭 epic-platform-baseline（Done when 已有 2026-11-09 本地等价环境证据）
-2. 关闭后开工 epic-gateway-delivery 故事 2.1（Gateway 投递薄路径 tracer），票面见 `_bmad-output/initiative-queue-platform/tickets/epic-gateway-delivery/tickets/tickets.toml`
-3. epic-gateway-delivery 收口后，initiative 的 epic 3（epic-worker-execution）才会解锁
-4. 真实预发主机部署后仍建议实跑一次 `scripts/verify-baseline`，作为环境差异的补充证据
+Epic 4（epic-first-task-types）已全部完成并验收，无阻塞项。建议下一步：
+1. 可选：补真实 Redis 集成测试覆盖 `email:send` / `http:post` 的 `dmsq:biz:` 幂等键写入与重复跳过（当前仅有单元测试 + mock）。
+2. 执行 epic-first-task-types retrospective，校验顶层 `_bmad-output/initiative-queue-platform/tickets/tickets.toml` 状态树。
+3. 如需重新验收：`docker compose up -d --build --wait` 后按 4.5 用法运行脚本；Asynqmon 登录凭据丢失时用 `scripts/gen-monitor-auth.ps1 -Force` 轮换。
+4. 修复本机 Go PATH 后才能直接运行 `gofmt`/`go vet`/`go test`；否则继续用 `golang:1.27.3` 容器（见 Known Issues）。

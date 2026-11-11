@@ -1,0 +1,921 @@
+#!/usr/bin/env bash
+# verify-gateway — epic-gateway-delivery 端到端验收套件（故事 2.9）。
+#
+# 用法（在预发/验收主机的仓库根目录执行）：
+#   DMS_QUEUE_GATEWAY_API_KEY=<producer-api-key> \
+#     DMS_QUEUE_GATEWAY_PRODUCER_ID=<producer-id> \
+#     bash scripts/verify-gateway
+#
+# 可选变量：
+#   DMS_QUEUE_GATEWAY_PRODUCER_ID  仅一个 active producer 时可省略，脚本自动取
+#   DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS  投递到执行完成的延迟上限，默认 10
+#   DMS_QUEUE_IMAGE_TAG            缺省取当前 commit SHA（与 verify-baseline 一致）
+#
+# 覆盖 epic Done when 的自动化部分：
+#   1. 前置检查（compose、配置文件、API Key、栈健康、Redis 就绪）
+#   2. 状态码矩阵：202 / 400 / 401 / 403 / 413 / 429 / 503
+#   3. 幂等：重复投递返回同一 task_id 且只入队一条；短 TTL 过期后得到新 task_id
+#   4. 投递延迟：POST 到 worker task completed，correlation_id 贯通
+#   5. 日志脱敏：容器日志检索不到 API Key 明文
+#
+# 安全约束：不执行 docker compose down；不清空共享 Redis；503 与短 TTL 验证
+# 使用一次性临时 gateway 容器，验收后删除；主栈保持运行供人工复核。
+# 兼容 bash 3.2+，不依赖 jq；需要 docker（compose v2）、awk/grep/sed。
+#
+# 注意：API Key 只通过 env 传入容器内的请求，不写入脚本输出或容器环境变量；
+# 使用 tee 保存证据时请勿把 Key 直接写在命令里（用 env 变量传递）。
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR/.."
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+TMPDIR_VERIFY=""
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); printf '[SKIP] %s\n' "$1"; }
+info() { printf '[INFO] %s\n' "$1"; }
+section() { printf '\n==== %s ====\n' "$1"; }
+
+# 兜底清理：一次性 gateway 容器与临时目录不残留；主栈不动。
+cleanup() {
+	docker rm -f dms-verify-gateway-broken dms-verify-gateway-ttl >/dev/null 2>&1 || true
+	if [ -n "$TMPDIR_VERIFY" ] && [ -d "$TMPDIR_VERIFY" ]; then
+		rm -rf "$TMPDIR_VERIFY"
+	fi
+}
+trap cleanup EXIT
+
+# strip_quotes 去掉 YAML 标量两侧的引号，避免把引号当作 Redis 地址/密码的一部分。
+strip_quotes() {
+	printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+# duration_seconds 把 Go duration 的常用单值形式换算为秒；无法识别时回退 300（5m）。
+# 组合形式（如 1h30m）无法可靠换算时同样回退，避免算术错误中断验收。
+duration_seconds() {
+	ds_value=$1
+	case "$ds_value" in
+		*h)
+			ds_n=${ds_value%h}
+			case "$ds_n" in '' | *[!0-9]*) printf '300'; return ;; esac
+			printf '%s' "$((ds_n * 3600))"
+			;;
+		*m)
+			ds_n=${ds_value%m}
+			case "$ds_n" in '' | *[!0-9]*) printf '300'; return ;; esac
+			printf '%s' "$((ds_n * 60))"
+			;;
+		*s)
+			ds_n=${ds_value%s}
+			case "$ds_n" in '' | *[!0-9]*) printf '300'; return ;; esac
+			printf '%s' "$ds_n"
+			;;
+		*) printf '300' ;;
+	esac
+}
+
+# json_field 从紧凑 JSON 体提取字符串字段；字段不存在时返回空且不触发 set -e。
+json_field() {
+	printf '%s' "$2" | grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
+}
+
+# rate_pause 在小配额配置下给令牌桶留出补充时间，避免前置探针误触 429。
+# 默认 rps=100 时不产生任何等待。
+rate_pause() {
+	if [ "$RL_RPS" -lt 10 ]; then
+		sleep 1
+	fi
+}
+
+# probe_post 在目标容器内用 busybox nc 发送原始 HTTP 请求，结果写入全局 PROBE_* 变量：
+#   PROBE_STATUS / PROBE_RETRY_AFTER / PROBE_REQUEST_ID / PROBE_BODY
+# 参数：模式（compose|docker）、容器名、Authorization Token、X-Producer-Id、
+#       内联 body、容器内 post-file 路径、请求路径。
+# 使用容器内 nc 是因为预发 gateway 不发布宿主机端口，且 busybox wget 在 4xx/5xx 时
+# 不写响应体、不打印完整响应头（无法校验错误码与 Retry-After）。值经 docker exec -e
+# 传入，不拼接进 shell 命令，避免引号与转义问题。
+probe_post() {
+	pp_mode=$1
+	pp_container=$2
+	pp_auth=$3
+	pp_producer=$4
+	pp_body=$5
+	pp_postfile=$6
+	pp_path=$7
+
+	if [ "$pp_mode" = "compose" ]; then
+		set -- docker compose exec -T
+	else
+		set -- docker exec -i
+	fi
+
+	probe_raw=$(
+		"$@" \
+			-e PROBE_AUTH="$pp_auth" \
+			-e PROBE_PRODUCER="$pp_producer" \
+			-e PROBE_BODY="$pp_body" \
+			-e PROBE_POSTFILE="$pp_postfile" \
+			-e PROBE_PATH="$pp_path" \
+			-e PROBE_PORT="$GW_PORT" \
+			"$pp_container" sh -s <<'PROBE_EOF'
+req=/tmp/acceptance.req
+raw=/tmp/acceptance.raw
+fifo=/tmp/acceptance.fifo
+rm -f "$raw" "$fifo" /tmp/acceptance.err
+: > "$req"
+printf 'POST %s HTTP/1.1\r\n' "$PROBE_PATH" >> "$req"
+printf 'Host: 127.0.0.1:%s\r\n' "$PROBE_PORT" >> "$req"
+printf 'Content-Type: application/json\r\n' >> "$req"
+if [ -n "$PROBE_POSTFILE" ]; then
+	len=$(wc -c < "$PROBE_POSTFILE" | tr -d ' ')
+	printf 'Content-Length: %s\r\n' "$len" >> "$req"
+else
+	printf 'Content-Length: %s\r\n' "${#PROBE_BODY}" >> "$req"
+fi
+printf 'Connection: close\r\n' >> "$req"
+if [ -n "$PROBE_AUTH" ]; then
+	printf 'Authorization: Bearer %s\r\n' "$PROBE_AUTH" >> "$req"
+fi
+if [ -n "$PROBE_PRODUCER" ]; then
+	printf 'X-Producer-Id: %s\r\n' "$PROBE_PRODUCER" >> "$req"
+fi
+printf '\r\n' >> "$req"
+if [ -n "$PROBE_POSTFILE" ]; then
+	cat "$PROBE_POSTFILE" >> "$req"
+else
+	printf '%s' "$PROBE_BODY" >> "$req"
+fi
+
+# 用 FIFO 保持 nc 的 stdin 不出现 EOF：busybox nc 在 stdin EOF 时会关闭套接字写方向，
+# Go 1.20+ 服务端检测到客户端断开后会取消请求 context，导致投递用例间歇性误报 503。
+# 因此先写请求，再等待响应体收尾（网关响应体均为 JSON，以 } 结尾），最后关闭写端。
+mkfifo "$fifo"
+(nc -w 10 127.0.0.1 "$PROBE_PORT" < "$fifo" > "$raw" 2>/tmp/acceptance.err) &
+nc_pid=$!
+exec 9> "$fifo"
+cat "$req" >&9 2>/dev/null || true
+i=0
+while [ "$i" -lt 100 ]; do
+	if [ -s "$raw" ] && tail -c 4 "$raw" 2>/dev/null | grep -q '}'; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.05
+done
+exec 9>&-
+wait "$nc_pid" 2>/dev/null || true
+rm -f "$fifo"
+tr -d '\r' < "$raw" > /tmp/acceptance.norm 2>/dev/null || true
+
+status=$(head -n1 /tmp/acceptance.norm 2>/dev/null | awk '{print $2; exit}')
+retry=$(awk '/^$/ { exit } { k = tolower($1); if (k == "retry-after:") { print $2; exit } }' /tmp/acceptance.norm)
+reqid=$(awk '/^$/ { exit } { k = tolower($1); if (k == "x-request-id:") { print $2; exit } }' /tmp/acceptance.norm)
+
+printf '__STATUS__%s\n' "${status:-000}"
+printf '__RETRY__%s\n' "$retry"
+printf '__REQID__%s\n' "$reqid"
+printf '__BODY_BEGIN__\n'
+awk 'body { print } /^$/ { body = 1 }' /tmp/acceptance.norm
+printf '\n__BODY_END__\n'
+PROBE_EOF
+	) || true
+
+	PROBE_STATUS=$(printf '%s\n' "$probe_raw" | sed -n 's/^__STATUS__//p' | head -n1)
+	PROBE_RETRY_AFTER=$(printf '%s\n' "$probe_raw" | sed -n 's/^__RETRY__//p' | head -n1 | tr -d '\r')
+	PROBE_REQUEST_ID=$(printf '%s\n' "$probe_raw" | sed -n 's/^__REQID__//p' | head -n1 | tr -d '\r')
+	PROBE_BODY=$(printf '%s\n' "$probe_raw" | sed -n '/^__BODY_BEGIN__$/,/^__BODY_END__$/p' | sed '1d;$d')
+}
+
+# expect_error 断言统一错误体的状态码、code 与 request_id 回显一致性。
+expect_error() {
+	ee_status=$1
+	ee_code=$2
+	ee_desc=$3
+
+	if [ "$PROBE_STATUS" = "$ee_status" ]; then
+		pass "$ee_desc（HTTP $PROBE_STATUS）"
+	else
+		fail "$ee_desc：期望 HTTP $ee_status，实际 $PROBE_STATUS"
+	fi
+
+	ee_actual=$(json_field code "$PROBE_BODY")
+	if [ "$ee_actual" = "$ee_code" ]; then
+		pass "$ee_desc 错误码 $ee_code"
+	else
+		fail "$ee_desc：期望 code=$ee_code，实际=${ee_actual:-空}（body: $(printf '%s' "$PROBE_BODY" | head -c 160)）"
+	fi
+
+	ee_rid=$(json_field request_id "$PROBE_BODY")
+	if [ -n "$ee_rid" ] && [ "$ee_rid" = "$PROBE_REQUEST_ID" ]; then
+		pass "$ee_desc request_id 与响应头一致"
+	else
+		fail "$ee_desc request_id 缺失或与响应头不一致（body=${ee_rid:-空} header=${PROBE_REQUEST_ID:-空}）"
+	fi
+}
+
+# make_big_body 在目标容器生成超过 max_payload_bytes 的合法 JSON，输出文件字节数。
+make_big_body() {
+	mb_mode=$1
+	mb_container=$2
+	mb_max=$3
+	mb_prefix='{"task_type":"system:ping","data":{"message":"'
+	mb_suffix='"}}'
+	mb_total=$((mb_max + 64))
+	mb_pad=$((mb_total - ${#mb_prefix} - ${#mb_suffix}))
+	if [ "$mb_pad" -lt 1 ]; then
+		printf '0'
+		return 0
+	fi
+
+	if [ "$mb_mode" = "compose" ]; then
+		set -- docker compose exec -T
+	else
+		set -- docker exec -i
+	fi
+
+	"$@" \
+		-e BIG_PREFIX="$mb_prefix" \
+		-e BIG_SUFFIX="$mb_suffix" \
+		-e BIG_PAD="$mb_pad" \
+		"$mb_container" sh -s <<'BIG_EOF'
+{ printf '%s' "$BIG_PREFIX"; awk -v n="$BIG_PAD" 'BEGIN { for (i = 0; i < n; i++) printf "a" }'; printf '%s' "$BIG_SUFFIX"; } > /tmp/acceptance-big.json
+wc -c < /tmp/acceptance-big.json
+BIG_EOF
+}
+
+# probe_burst 在容器内并发发送 burst+N 个请求，统计 429/400/其他数量与 Retry-After。
+# 使用未注册 task_type，令牌被消耗但不会真正入队，避免给共享队列制造大量 ping。
+probe_burst() {
+	pb_mode=$1
+	pb_container=$2
+	pb_auth=$3
+	pb_producer=$4
+	pb_body=$5
+	pb_total=$6
+
+	if [ "$pb_mode" = "compose" ]; then
+		set -- docker compose exec -T
+	else
+		set -- docker exec -i
+	fi
+
+	burst_raw=$(
+		"$@" \
+			-e BURST_AUTH="$pb_auth" \
+			-e BURST_PRODUCER="$pb_producer" \
+			-e BURST_BODY="$pb_body" \
+			-e BURST_TOTAL="$pb_total" \
+			-e BURST_PORT="$GW_PORT" \
+			-e BURST_PATH="/v1/tasks" \
+			"$pb_container" sh -s <<'BURST_EOF'
+send_one() {
+	so_idx=$1
+	so_req="/tmp/acceptance-burst.req.$so_idx"
+	: > "$so_req"
+	printf 'POST %s HTTP/1.1\r\n' "$BURST_PATH" >> "$so_req"
+	printf 'Host: 127.0.0.1:%s\r\n' "$BURST_PORT" >> "$so_req"
+	printf 'Content-Type: application/json\r\n' >> "$so_req"
+	printf 'Content-Length: %s\r\n' "${#BURST_BODY}" >> "$so_req"
+	printf 'Connection: close\r\n' >> "$so_req"
+	if [ -n "$BURST_AUTH" ]; then
+		printf 'Authorization: Bearer %s\r\n' "$BURST_AUTH" >> "$so_req"
+	fi
+	if [ -n "$BURST_PRODUCER" ]; then
+		printf 'X-Producer-Id: %s\r\n' "$BURST_PRODUCER" >> "$so_req"
+	fi
+	printf '\r\n' >> "$so_req"
+	printf '%s' "$BURST_BODY" >> "$so_req"
+	nc -w 10 127.0.0.1 "$BURST_PORT" < "$so_req" > "/tmp/acceptance-burst.resp.$so_idx" 2>/dev/null || true
+	rm -f "$so_req"
+}
+
+i=0
+while [ "$i" -lt "$BURST_TOTAL" ]; do
+	send_one "$i" &
+	i=$((i + 1))
+done
+wait
+
+c429=0
+c400=0
+cother=0
+retry=""
+i=0
+while [ "$i" -lt "$BURST_TOTAL" ]; do
+	code=$(head -n1 "/tmp/acceptance-burst.resp.$i" 2>/dev/null | tr -d '\r' | awk '{print $2; exit}')
+	case "$code" in
+		429)
+			c429=$((c429 + 1))
+			if [ -z "$retry" ]; then
+				retry=$(tr -d '\r' < "/tmp/acceptance-burst.resp.$i" 2>/dev/null | awk '/^$/ { exit } { k = tolower($1); if (k == "retry-after:") { print $2; exit } }')
+			fi
+			;;
+		400) c400=$((c400 + 1)) ;;
+		*) cother=$((cother + 1)) ;;
+	esac
+	rm -f "/tmp/acceptance-burst.resp.$i"
+	i=$((i + 1))
+done
+
+printf '__BURST__%s %s %s %s\n' "$c429" "$c400" "$cother" "${retry:-0}"
+BURST_EOF
+	) || true
+
+	PROBE_BURST=$(printf '%s\n' "$burst_raw" | sed -n 's/^__BURST__//p' | head -n1)
+}
+
+# redis_cmd 通过一次性 redis-cli 容器只读访问共享 Redis；连接失败时返回非零。
+redis_cmd() {
+	docker run --rm --add-host host.docker.internal:host-gateway redis:7-alpine \
+		redis-cli --no-auth-warning \
+		${CFG_REDIS_USERNAME:+--user "$CFG_REDIS_USERNAME"} \
+		${CFG_REDIS_PASSWORD:+-a "$CFG_REDIS_PASSWORD"} \
+		-h "$REDIS_HOST" -p "$REDIS_PORT" -n "$CFG_REDIS_DB" "$@" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- 0. 前置检查
+section "0. 前置检查"
+
+missing=0
+for cmd in docker awk grep sed git; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		fail "缺少必需命令：$cmd"
+		missing=1
+	fi
+done
+[ "$missing" -eq 0 ] && pass "必需命令可用（docker/awk/grep/sed/git）"
+
+if docker compose version >/dev/null 2>&1; then
+	pass "docker compose v2 可用"
+else
+	fail "docker compose v2 不可用"
+	exit 1
+fi
+
+if [ -f .env ]; then
+	pass ".env 存在"
+else
+	fail ".env 缺失（请按 .env.example 准备部署变量）"
+fi
+
+if [ -f configs/config.yaml ]; then
+	pass "configs/config.yaml 存在"
+else
+	fail "configs/config.yaml 缺失（请按 configs/config.example.yaml 准备）"
+fi
+
+if [ ! -f .env ] || [ ! -f configs/config.yaml ]; then
+	printf '\n前置条件不满足，终止验收。\n'
+	exit 1
+fi
+
+# 读取 .env 供脚本自身使用；已存在的 shell 环境变量优先（与 Compose 取值顺序一致）。
+while IFS='=' read -r k v || [ -n "$k" ]; do
+	case "$k" in '' | '#'*) continue ;; esac
+	v=${v%$'\r'}
+	if [ -z "${!k:-}" ]; then
+		export "$k=$v"
+	fi
+done <.env
+
+IMAGE_NAME=${DMS_QUEUE_IMAGE:-dms-server-queue}
+MONITOR_AUTH_FILE=${DMS_QUEUE_MONITOR_AUTH_FILE:-./deployments/docker/nginx/htpasswd}
+LATENCY_LIMIT=${DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS:-10}
+case "$LATENCY_LIMIT" in
+	'' | *[!0-9]*)
+		fail "DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 必须是非负整数，当前：$LATENCY_LIMIT"
+		exit 1
+		;;
+esac
+
+if [ -s "$MONITOR_AUTH_FILE" ]; then
+	pass "监控 Basic Auth 凭据文件存在（$MONITOR_AUTH_FILE，Compose 启动需要）"
+else
+	fail "监控凭据文件缺失或为空：$MONITOR_AUTH_FILE（请先运行 scripts/gen-monitor-auth.ps1）"
+	exit 1
+fi
+
+HAVE_GIT=0
+HEAD_SHA=""
+if [ -d .git ] && git rev-parse HEAD >/dev/null 2>&1; then
+	HAVE_GIT=1
+	HEAD_SHA=$(git rev-parse HEAD)
+fi
+
+if [ -z "${DMS_QUEUE_IMAGE_TAG:-}" ]; then
+	if [ "$HAVE_GIT" -eq 1 ]; then
+		export DMS_QUEUE_IMAGE_TAG=$HEAD_SHA
+		info "DMS_QUEUE_IMAGE_TAG 未设置，使用当前 commit：$HEAD_SHA"
+	else
+		fail "DMS_QUEUE_IMAGE_TAG 未设置且目录不是 git 检出，无法确定镜像 tag"
+		exit 1
+	fi
+fi
+
+# 从 configs/config.yaml 读取验收所需的真实配置（应用配置以 YAML 为唯一来源）。
+GW_LISTEN=$(strip_quotes "$(awk '/^gateway:/{g=1} g && /^  listen_addr:/{sub(/^  listen_addr: */,""); print; exit}' configs/config.yaml)")
+GW_PORT=${GW_LISTEN##*:}
+GW_PORT=${GW_PORT:-8080}
+
+MAX_PAYLOAD_BYTES=$(awk '/^gateway:/{g=1} g && /^  max_payload_bytes:/{sub(/^  max_payload_bytes: */,""); print; exit}' configs/config.yaml)
+MAX_PAYLOAD_BYTES=${MAX_PAYLOAD_BYTES:-1048576}
+
+RL_RPS=$(awk '/^gateway:/{g=1} g && /^  rate_limit:/{rl=1} rl && /^    rps:/{sub(/^    rps: */,""); print; exit}' configs/config.yaml)
+RL_RPS=${RL_RPS:-100}
+RL_BURST=$(awk '/^gateway:/{g=1} g && /^  rate_limit:/{rl=1} rl && /^    burst:/{sub(/^    burst: */,""); print; exit}' configs/config.yaml)
+RL_BURST=${RL_BURST:-$RL_RPS}
+
+IDEM_TTL=$(awk '/^gateway:/{g=1} g && /^  idempotency:/{i=1} i && /^    ttl:/{sub(/^    ttl: */,""); print; exit}' configs/config.yaml)
+IDEM_TTL=${IDEM_TTL:-5m}
+IDEM_TTL_SECONDS=$(duration_seconds "$IDEM_TTL")
+
+DEFAULT_QUEUE=$(awk '/^worker:/{w=1} w && /^  default_queue:/{sub(/^  default_queue: */,""); print; exit}' configs/config.yaml)
+DEFAULT_QUEUE=${DEFAULT_QUEUE:-default}
+
+CFG_REDIS_ADDR=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  addr:/{sub(/^  addr: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_USERNAME=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  username:/{sub(/^  username: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_PASSWORD=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_DB=$(awk '/^redis:/{r=1} r && /^  db:/{sub(/^  db: */,""); print; exit}' configs/config.yaml)
+CFG_REDIS_DB=${CFG_REDIS_DB:-5}
+
+REDIS_HOST=${CFG_REDIS_ADDR%:*}
+REDIS_PORT=${CFG_REDIS_ADDR##*:}
+case "$REDIS_HOST" in
+	127.0.0.1 | localhost) REDIS_HOST=host.docker.internal ;;
+esac
+
+API_KEY=${DMS_QUEUE_GATEWAY_API_KEY:-}
+if [ -z "$API_KEY" ]; then
+	fail "未设置 DMS_QUEUE_GATEWAY_API_KEY（API Key 只通过环境变量传入）"
+	printf '\n缺少 Producer API Key，终止验收。用法示例：\n'
+	printf '  DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-gateway\n'
+	exit 1
+fi
+if [ "${#API_KEY}" -lt 8 ]; then
+	info "提示：API Key 长度小于 8，日志检索可能出现误报；建议使用足够长度的测试 Key"
+fi
+
+# 读取 active producer；环境变量未指定时，仅在唯一 active producer 的情况下自动选择。
+ACTIVE_PRODUCER_IDS=$(awk '
+	/^gateway:/ { gw = 1 }
+	gw && /^[[:space:]]*auth:/ { au = 1 }
+	au && /^[[:space:]]*producers:/ { pr = 1 }
+	pr && /^[[:space:]]*-[[:space:]]*id:/ { id = $3 }
+	pr && /^[[:space:]]*active:/ { if ($2 == "true" && id != "") print id }
+' configs/config.yaml)
+
+PRODUCER_ID=${DMS_QUEUE_GATEWAY_PRODUCER_ID:-}
+if [ -z "$PRODUCER_ID" ]; then
+	active_count=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -c '[^[:space:]]' || true)
+	active_count=${active_count:-0}
+	if [ "$active_count" -eq 1 ]; then
+		PRODUCER_ID=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep '[^[:space:]]' | head -n1)
+		info "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，自动使用唯一 active producer：$PRODUCER_ID"
+	else
+		fail "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，且配置中 active producer 数量为 $active_count"
+		exit 1
+	fi
+fi
+
+if [ -n "$ACTIVE_PRODUCER_IDS" ] && ! printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -qx "$PRODUCER_ID"; then
+	fail "producer_id=$PRODUCER_ID 不在配置的 active producer 列表中（active: $(printf '%s' "$ACTIVE_PRODUCER_IDS" | tr '\n' ' ')）"
+	exit 1
+fi
+
+info "gateway 端口：$GW_PORT；默认队列：$DEFAULT_QUEUE；max_payload=$MAX_PAYLOAD_BYTES；限流 rps=$RL_RPS burst=$RL_BURST；幂等 TTL=$IDEM_TTL"
+info "Redis（只读检查）：$CFG_REDIS_ADDR db=$CFG_REDIS_DB；镜像：$IMAGE_NAME:$DMS_QUEUE_IMAGE_TAG；延迟上限：${LATENCY_LIMIT}s"
+
+# ------------------------------------------------- 1. 栈健康与 Redis 就绪
+section "1. 栈健康与 Redis 就绪"
+
+if docker compose up -d --build --wait; then
+	pass "docker compose up -d --build --wait 完成（四容器就绪）"
+else
+	fail "docker compose up --wait 失败：容器未能进入 healthy"
+	printf '\n启动失败，终止验收。\n'
+	exit 1
+fi
+
+ps_out=$(docker compose ps --format '{{.Service}} {{.State}} {{.Status}}')
+for svc in queue-gateway queue-worker; do
+	line=$(printf '%s\n' "$ps_out" | grep "^$svc " || true)
+	if printf '%s' "$line" | grep -q 'running' && printf '%s' "$line" | grep -q '(healthy)'; then
+		pass "$svc running + healthy"
+	else
+		fail "$svc 未达到 healthy：${line:-未找到容器}"
+	fi
+done
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/healthz" 2>/dev/null; then
+	pass "/healthz 返回 200（进程存活）"
+else
+	fail "/healthz 未返回 200"
+fi
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/readyz" 2>/dev/null; then
+	pass "/readyz 返回 200（Redis 可达）"
+else
+	fail "/readyz 未返回 200（Redis 当前应可达，后续投递用例将不可用）"
+	printf '\nRedis 未就绪，终止验收。\n'
+	exit 1
+fi
+
+# ------------------------------------------------------------- 2. 状态码矩阵
+section "2. 状态码矩阵（202 / 400 / 401 / 403 / 413）"
+
+valid_body='{"task_type":"system:ping","data":{"message":"acceptance"}}'
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" \
+	"{\"task_type\":\"system:ping\",\"data\":{\"message\":\"accept-202\"},\"correlation_id\":\"accept-202-$RUN_ID\"}" \
+	"" "/v1/tasks"
+if [ "$PROBE_STATUS" = "202" ]; then
+	pass "合法投递返回 202"
+else
+	fail "合法投递：期望 HTTP 202，实际 $PROBE_STATUS（body: $(printf '%s' "$PROBE_BODY" | head -c 160)）"
+fi
+task_id_202=$(json_field task_id "$PROBE_BODY")
+if [ -n "$task_id_202" ]; then
+	pass "202 响应含 task_id（$task_id_202）"
+else
+	fail "202 响应缺少 task_id（body: $(printf '%s' "$PROBE_BODY" | head -c 160)）"
+fi
+if [ "$(json_field queue "$PROBE_BODY")" = "$DEFAULT_QUEUE" ]; then
+	pass "202 响应 queue=$DEFAULT_QUEUE"
+else
+	fail "202 响应 queue 不符：$(json_field queue "$PROBE_BODY")"
+fi
+if [ "$(json_field task_type "$PROBE_BODY")" = "system:ping" ]; then
+	pass "202 响应 task_type=system:ping"
+else
+	fail "202 响应 task_type 不符：$(json_field task_type "$PROBE_BODY")"
+fi
+if [ "$(json_field producer_id "$PROBE_BODY")" = "$PRODUCER_ID" ]; then
+	pass "202 响应 producer_id=$PRODUCER_ID"
+else
+	fail "202 响应 producer_id 不符：$(json_field producer_id "$PROBE_BODY")"
+fi
+if [ -n "$PROBE_REQUEST_ID" ]; then
+	pass "202 响应头含 X-Request-ID（$PROBE_REQUEST_ID）"
+else
+	fail "202 响应缺少 X-Request-ID 头"
+fi
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" '{"task_type":' "" "/v1/tasks"
+expect_error 400 INVALID_REQUEST "非法 JSON"
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" \
+	'{"task_type":"unknown:acceptance","data":{}}' "" "/v1/tasks"
+expect_error 400 TASK_TYPE_NOT_ALLOWED "未注册 task_type"
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" \
+	'{"task_type":"system:ping","data":{"message":123}}' "" "/v1/tasks"
+expect_error 400 INVALID_PAYLOAD "payload schema 不合法"
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" \
+	'{"task_type":"system:ping","data":{},"queue":"not-allowed"}' "" "/v1/tasks"
+expect_error 400 INVALID_REQUEST "queue 不在允许名单"
+
+probe_post compose queue-gateway "" "$PRODUCER_ID" "$valid_body" "" "/v1/tasks"
+expect_error 401 AUTH_FAILED "缺失 Authorization"
+
+probe_post compose queue-gateway "acceptance-invalid-$RUN_ID" "$PRODUCER_ID" "$valid_body" "" "/v1/tasks"
+expect_error 401 AUTH_FAILED "未知 API Key"
+
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID-mismatch" "$valid_body" "" "/v1/tasks"
+expect_error 403 PRODUCER_MISMATCH "Key 与 X-Producer-Id 不匹配"
+
+rate_pause
+big_size=$(make_big_body compose queue-gateway "$MAX_PAYLOAD_BYTES" || true)
+big_size=${big_size:-0}
+if [ "$big_size" -gt "$MAX_PAYLOAD_BYTES" ]; then
+	pass "已生成超过 max_payload_bytes 的请求体（$big_size 字节）"
+else
+	fail "无法生成超限请求体（生成 $big_size 字节，上限 $MAX_PAYLOAD_BYTES）"
+fi
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" "" "/tmp/acceptance-big.json" "/v1/tasks"
+expect_error 413 PAYLOAD_TOO_LARGE "请求体超过 max_payload_bytes"
+docker compose exec -T queue-gateway rm -f /tmp/acceptance-big.json >/dev/null 2>&1 || true
+
+# --------------------------------------------------- 3. 幂等重复（主栈）
+section "3. 幂等重复投递（主栈）"
+
+IDEM_KEY="accept-idem-$RUN_ID"
+IDEM_BODY="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"accept-idem\"},\"idempotency_key\":\"$IDEM_KEY\",\"correlation_id\":\"accept-idem-$RUN_ID\"}"
+
+redis_ok=0
+if redis_cmd PING 2>/dev/null | grep -q 'PONG'; then
+	redis_ok=1
+	pass "redis-cli 可连接配置 Redis（只读检查）"
+else
+	skip "redis-cli 无法连接 $CFG_REDIS_ADDR，跳过 Redis 侧幂等证据"
+fi
+
+queue_before=0
+if [ "$redis_ok" -eq 1 ]; then
+	queue_before=$(redis_cmd LLEN "asynq:{$DEFAULT_QUEUE}:pending" 2>/dev/null || true)
+	queue_before=${queue_before:-0}
+fi
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" "$IDEM_BODY" "" "/v1/tasks"
+if [ "$PROBE_STATUS" = "202" ]; then
+	pass "幂等首次投递返回 202"
+else
+	fail "幂等首次投递：期望 HTTP 202，实际 $PROBE_STATUS"
+fi
+first_task_id=$(json_field task_id "$PROBE_BODY")
+first_body=$PROBE_BODY
+
+rate_pause
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" "$IDEM_BODY" "" "/v1/tasks"
+if [ "$PROBE_STATUS" = "202" ]; then
+	pass "幂等重复投递返回 202"
+else
+	fail "幂等重复投递：期望 HTTP 202，实际 $PROBE_STATUS"
+fi
+second_task_id=$(json_field task_id "$PROBE_BODY")
+
+if [ -n "$first_task_id" ] && [ "$first_task_id" = "$second_task_id" ]; then
+	pass "幂等重复返回同一 task_id（$first_task_id）"
+else
+	fail "幂等重复 task_id 不一致：first=${first_task_id:-空} second=${second_task_id:-空}"
+fi
+if [ "$first_body" = "$PROBE_BODY" ]; then
+	pass "幂等重复响应体与首次完全一致"
+else
+	fail "幂等重复响应体不一致：first=$first_body second=$PROBE_BODY"
+fi
+
+if [ "$redis_ok" -eq 1 ]; then
+	idem_key="dmsq:idem:$PRODUCER_ID:system:ping:$IDEM_KEY"
+	exists=$(redis_cmd EXISTS "$idem_key" 2>/dev/null || true)
+	ttl_value=$(redis_cmd TTL "$idem_key" 2>/dev/null || true)
+	if [ "$exists" = "1" ]; then
+		pass "Redis 存在幂等键 dmsq:idem:…（作用域 producer+task_type）"
+	else
+		fail "Redis 未找到幂等键 $idem_key（EXISTS=${exists:-空}）"
+	fi
+	case "$ttl_value" in
+		'' | *[!0-9]*)
+			fail "幂等键 TTL 非整数：${ttl_value:-空}"
+			;;
+		*)
+			if [ "$ttl_value" -gt 0 ] && [ "$ttl_value" -le $((IDEM_TTL_SECONDS + 10)) ]; then
+				pass "幂等键 TTL=${ttl_value}s（配置 $IDEM_TTL）"
+			else
+				fail "幂等键 TTL=$ttl_value，期望 1..$((IDEM_TTL_SECONDS + 10))"
+			fi
+			;;
+	esac
+
+	queue_after=$(redis_cmd LLEN "asynq:{$DEFAULT_QUEUE}:pending" 2>/dev/null || true)
+	queue_after=${queue_after:-0}
+	case "$queue_before" in '' | *[!0-9]*) queue_before=0 ;; esac
+	case "$queue_after" in '' | *[!0-9]*) queue_after=0 ;; esac
+	queue_delta=$((queue_after - queue_before))
+	if [ "$queue_delta" -le 1 ]; then
+		pass "pending 队列增量 ≤ 1（before=$queue_before after=$queue_after）"
+	else
+		skip "pending 增量=$queue_delta（可能含其他 producer 的并发流量，以同 task_id 证据为准）"
+	fi
+fi
+
+# -------------------------------------------- 4. 幂等 TTL 过期（一次性 gateway）
+section "4. 幂等 TTL 过期（一次性 gateway，2s 窗口）"
+
+TMPDIR_VERIFY=$(mktemp -d)
+chmod 755 "$TMPDIR_VERIFY"
+
+# 生成短 TTL 配置：有 idempotency 段则替换 ttl，无则插入；其余配置原样保留。
+if grep -q '^  idempotency:' configs/config.yaml; then
+	awk '
+		/^  idempotency:/ { print; inidem = 1; next }
+		inidem && /^    ttl:/ { print "    ttl: 2s"; inidem = 0; next }
+		inidem && /^  [^ ]/ { print "    ttl: 2s"; inidem = 0; print; next }
+		{ print }
+		END { if (inidem) print "    ttl: 2s" }
+	' configs/config.yaml >"$TMPDIR_VERIFY/ttl-config.yaml"
+else
+	awk '
+		/^gateway:/ { print; print "  idempotency:"; print "    ttl: 2s"; next }
+		{ print }
+	' configs/config.yaml >"$TMPDIR_VERIFY/ttl-config.yaml"
+fi
+chmod 644 "$TMPDIR_VERIFY/ttl-config.yaml"
+
+docker rm -f dms-verify-gateway-ttl >/dev/null 2>&1 || true
+if docker run -d --rm --name dms-verify-gateway-ttl \
+	--add-host host.docker.internal:host-gateway \
+	-v "$TMPDIR_VERIFY/ttl-config.yaml:/app/configs/config.yaml:ro" \
+	"$IMAGE_NAME:$DMS_QUEUE_IMAGE_TAG" gateway >/dev/null; then
+
+	ttl_ready=0
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if docker exec dms-verify-gateway-ttl wget -q -O /dev/null "http://127.0.0.1:$GW_PORT/readyz" 2>/dev/null; then
+			ttl_ready=1
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+
+	if [ "$ttl_ready" -eq 1 ]; then
+		TTL_KEY="accept-ttl-$RUN_ID"
+		TTL_BODY="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"accept-ttl\"},\"idempotency_key\":\"$TTL_KEY\"}"
+		probe_post docker dms-verify-gateway-ttl "$API_KEY" "$PRODUCER_ID" "$TTL_BODY" "" "/v1/tasks"
+		if [ "$PROBE_STATUS" = "202" ]; then
+			ttl_task_a=$(json_field task_id "$PROBE_BODY")
+			pass "TTL 首次投递返回 202（task_id=$ttl_task_a）"
+		else
+			ttl_task_a=""
+			fail "TTL 首次投递：期望 HTTP 202，实际 $PROBE_STATUS"
+		fi
+
+		probe_post docker dms-verify-gateway-ttl "$API_KEY" "$PRODUCER_ID" "$TTL_BODY" "" "/v1/tasks"
+		ttl_task_b=$(json_field task_id "$PROBE_BODY")
+		if [ -n "$ttl_task_a" ] && [ "$ttl_task_a" = "$ttl_task_b" ]; then
+			pass "TTL 窗口内重复投递返回同一 task_id"
+		else
+			fail "TTL 窗口内重复投递 task_id 不一致：first=${ttl_task_a:-空} second=${ttl_task_b:-空}"
+		fi
+
+		sleep 3
+		probe_post docker dms-verify-gateway-ttl "$API_KEY" "$PRODUCER_ID" "$TTL_BODY" "" "/v1/tasks"
+		ttl_task_c=$(json_field task_id "$PROBE_BODY")
+		if [ "$PROBE_STATUS" = "202" ] && [ -n "$ttl_task_c" ] && [ "$ttl_task_c" != "$ttl_task_a" ]; then
+			pass "TTL 过期后再次投递得到新 task_id（$ttl_task_c）"
+		else
+			fail "TTL 过期后：期望 202 且新 task_id，实际 status=$PROBE_STATUS task=${ttl_task_c:-空}（首次 ${ttl_task_a:-空}）"
+		fi
+	else
+		skip "一次性 gateway 的 /readyz 未在 20s 内就绪（无法访问配置 Redis），跳过短 TTL 过期验证"
+	fi
+	docker rm -f dms-verify-gateway-ttl >/dev/null 2>&1 || true
+else
+	fail "无法启动一次性短 TTL gateway 容器"
+fi
+
+# ------------------------------------------------------------- 5. 投递延迟
+section "5. 投递延迟与 correlation_id 贯通"
+
+lat_corr="accept-corr-$RUN_ID"
+lat_body="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"accept-latency\"},\"correlation_id\":\"$lat_corr\"}"
+rate_pause
+lat_start=$SECONDS
+probe_post compose queue-gateway "$API_KEY" "$PRODUCER_ID" "$lat_body" "" "/v1/tasks"
+lat_task_id=$(json_field task_id "$PROBE_BODY")
+if [ "$PROBE_STATUS" = "202" ] && [ -n "$lat_task_id" ]; then
+	pass "延迟用例投递成功（task_id=$lat_task_id）"
+else
+	fail "延迟用例投递失败：status=$PROBE_STATUS task_id=${lat_task_id:-空}"
+fi
+
+completed_line=""
+if [ -n "$lat_task_id" ]; then
+	deadline=$((SECONDS + LATENCY_LIMIT + 20))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		completed_line=$(docker compose logs --no-color queue-worker 2>/dev/null | grep '"msg":"task completed"' | grep "$lat_task_id" | tail -n1 || true)
+		[ -n "$completed_line" ] && break
+		sleep 1
+	done
+	lat_elapsed=$((SECONDS - lat_start))
+	if [ -n "$completed_line" ]; then
+		if [ "$lat_elapsed" -le "$LATENCY_LIMIT" ]; then
+			pass "投递到执行完成耗时 ${lat_elapsed}s（≤ ${LATENCY_LIMIT}s）"
+		else
+			fail "投递到执行完成耗时 ${lat_elapsed}s，超过上限 ${LATENCY_LIMIT}s"
+		fi
+	else
+		fail "未在 $((LATENCY_LIMIT + 20))s 内找到 task completed 日志（task_id=$lat_task_id）"
+	fi
+fi
+
+if [ -n "$completed_line" ]; then
+	if printf '%s' "$completed_line" | grep -q "\"correlation_id\":\"$lat_corr\""; then
+		pass "correlation_id 贯通投递与执行（$lat_corr）"
+	else
+		fail "task completed 的 correlation_id 与投递不一致"
+	fi
+	for kv in "\"task_type\":\"system:ping\"" "\"queue\":\"$DEFAULT_QUEUE\""; do
+		if printf '%s' "$completed_line" | grep -q "$kv"; then
+			pass "task completed 日志含 $kv"
+		else
+			fail "task completed 日志缺少 $kv"
+		fi
+	done
+fi
+
+# --------------------------------------------------------------- 6. 限流 429
+section "6. 速率限制（429 + Retry-After）"
+
+burst_total=$((RL_BURST + 20))
+if [ "$burst_total" -gt 300 ]; then
+	skip "burst=$RL_BURST 过大，跳过并发超限验证（避免对预发网关施加过多并发）"
+else
+	probe_burst compose queue-gateway "$API_KEY" "$PRODUCER_ID" '{"task_type":"unknown:rate-limit","data":{}}' "$burst_total"
+	b429=$(printf '%s' "$PROBE_BURST" | awk '{print $1}')
+	b400=$(printf '%s' "$PROBE_BURST" | awk '{print $2}')
+	bother=$(printf '%s' "$PROBE_BURST" | awk '{print $3}')
+	bretry=$(printf '%s' "$PROBE_BURST" | awk '{print $4}')
+	b429=${b429:-0}
+	b400=${b400:-0}
+	bother=${bother:-0}
+	bretry=${bretry:-0}
+
+	if [ "$b429" -ge 1 ]; then
+		pass "并发 $burst_total 个请求中 $b429 个返回 429（burst=$RL_BURST）"
+	else
+		fail "并发 $burst_total 个请求未触发 429（400=$b400 其他=$bother）"
+	fi
+	if [ "$b400" -ge 1 ]; then
+		pass "配额内请求仍返回 400（未触发限流的请求正常进入校验）"
+	else
+		fail "配额内没有成功进入校验的请求（429=$b429 其他=$bother）"
+	fi
+	case "$bretry" in
+		'' | *[!0-9]*)
+			fail "429 响应缺少可解析的 Retry-After（实际：${bretry:-空}）"
+			;;
+		*)
+			if [ "$bretry" -ge 1 ]; then
+				pass "429 响应带 Retry-After=${bretry}s"
+			else
+				fail "Retry-After=$bretry，应为正整数秒"
+			fi
+			;;
+	esac
+	if [ "$bother" -gt 0 ]; then
+		info "并发请求中有 $bother 个非 400/429 响应（可能为连接失败 000），请检查网关日志"
+	fi
+fi
+
+# ------------------------------------------------------- 7. Redis 不可达 503
+section "7. Redis 不可达时返回 503（一次性 gateway）"
+
+# 复制真实配置并把 redis.addr 指向本机关闭端口，其余（认证/限流/幂等）保持不变。
+awk '
+	/^redis:/ { r = 1; print; next }
+	r && /^[[:space:]]*addr:/ { print "  addr: 127.0.0.1:63979"; r = 0; next }
+	{ print }
+' configs/config.yaml >"$TMPDIR_VERIFY/broken-config.yaml"
+chmod 644 "$TMPDIR_VERIFY/broken-config.yaml"
+
+docker rm -f dms-verify-gateway-broken >/dev/null 2>&1 || true
+if docker run -d --rm --name dms-verify-gateway-broken \
+	--add-host host.docker.internal:host-gateway \
+	-v "$TMPDIR_VERIFY/broken-config.yaml:/app/configs/config.yaml:ro" \
+	"$IMAGE_NAME:$DMS_QUEUE_IMAGE_TAG" gateway >/dev/null; then
+
+	broken_ready=0
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if docker exec dms-verify-gateway-broken wget -q -O /dev/null "http://127.0.0.1:$GW_PORT/healthz" 2>/dev/null; then
+			broken_ready=1
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+
+	if [ "$broken_ready" -eq 1 ]; then
+		probe_post docker dms-verify-gateway-broken "$API_KEY" "$PRODUCER_ID" "$valid_body" "" "/v1/tasks"
+		expect_error 503 REDIS_UNAVAILABLE "Redis 不可达时投递"
+	else
+		fail "一次性断路 gateway 的 /healthz 未在 20s 内就绪"
+	fi
+	docker rm -f dms-verify-gateway-broken >/dev/null 2>&1 || true
+else
+	fail "无法启动一次性断路 gateway 容器"
+fi
+
+# ------------------------------------------------------------- 8. 日志脱敏
+section "8. 日志脱敏（API Key 明文）"
+
+all_logs=$(docker compose logs --no-color 2>&1 || true)
+case "$all_logs" in
+	*"$API_KEY"*) fail "容器日志中检出 API Key 明文" ;;
+	*) pass "容器日志未检出 API Key 明文" ;;
+esac
+info "hitl 人工复核：docker compose logs --no-color | grep -F '<api-key>' 应无输出；请勿把 Key 固化到 shell 历史"
+
+# --------------------------------------------------------------------- 汇总
+section "汇总"
+printf 'PASS=%d FAIL=%d SKIP=%d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+info "证据保存：DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-gateway 2>&1 | tee verify-gateway-$(date +%Y%m%d-%H%M%S).log"
+info "hitl 待办：人工确认第 8 节日志检索无 API Key，并复核 gateway/worker 日志与队列状态"
+
+if [ "$FAIL_COUNT" -gt 0 ]; then
+	exit 1
+fi

@@ -42,6 +42,11 @@ services:
     <<: *app-base
     container_name: dms-server-queue-worker
     command: ["worker"]
+    # 注意：YAML 合并键中子级 volumes 会整体覆盖基类，因此这里必须重复配置文件挂载。
+    # 邮件模板以只读方式挂载到工作目录下，与 email.template_dir: templates/email 对应；改模板无需重建镜像。
+    volumes:
+      - ./configs/config.yaml:/app/configs/config.yaml:ro
+      - ./templates:/app/templates:ro
     healthcheck:
       # Worker 无 HTTP 端口，用进程级探针判断存活；procps 提供 pidof。
       test: ["CMD-SHELL", "pidof dms-server-queue > /dev/null"]

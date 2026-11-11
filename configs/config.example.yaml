@@ -11,11 +11,74 @@ redis:
 gateway:
   # gateway 仅容器内监听，不发布到宿主机公网端口。
   listen_addr: 127.0.0.1:8080
+  # 单个请求体最大字节数，超过返回 413；默认 1 MiB。
+  max_payload_bytes: 1048576
+  # 每个 producer 独立的进程内令牌桶配额：rps 为补充速率，burst 为桶容量（缺省 = rps）。
+  # 超过配额返回 429 RATE_LIMITED 并带 Retry-After 秒数；默认 rps=100、burst=100。
+  rate_limit:
+    rps: 100
+    burst: 100
+  # 幂等窗口：同一 producer + task_type + idempotency_key 在 TTL 内返回首次投递结果。默认 5m。
+  idempotency:
+    ttl: 5m
+  auth:
+    # Producer 认证：只存 API Key 的 SHA-256 哈希（64 位小写十六进制），不存明文。
+    # id 须全局唯一；active=false 的条目在认证时被视为吊销（v1 不热更新，吊销需重启）。
+    # 生成方式：echo -n "your-api-key" | sha256sum
+    producers:
+      - id: php-dms-server
+        key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4
+        active: true
+# worker 节 — 控制 Asynq Worker 进程的消费行为。
+#
+# concurrency：Worker 同时处理的最大任务数。每个任务独占一个 goroutine；
+#   设得越大，峰值并发越高，但每个任务的内存/CPU 开销也会叠加。
+#   建议 = CPU 核数 ~ CPU 核数 × 2（I/O 密集型任务可适当放大）。
+#   小于 1 会被拒绝启动。
+# shutdown_timeout：收到 SIGTERM/SIGINT 后，Worker 等待在途任务自然完成的最长时间。
+#   超时后 Asynq 强制中断未完成任务（会按重试语义重新入队）。默认 30s。
+# default_queue：Gateway 投递未显式指定队列时的默认去向；同时 Worker 自检 ping 也用此队列。
+#   必须在下方 queues 节中出现，否则启动即拒绝；空值默认 "default"。
 worker:
   concurrency: 10
   shutdown_timeout: 30s
   default_queue: default
+
+# queues 节 — 队列名 → 轮询权重。
+#
+# Asynq 按权重做加权轮询：权重 6 的队列在一个轮询周期内被拉取的次数
+# 是权重 1 队列的 6 倍。这里 critical:6 / default:3 / low:1 表示
+# "critical 优先级最高，default 次之，low 最低"。
+# 所有权重必须 >= 1；至少定义一个队列；队列名不能为空。
+# 任务的 Queue 分配由 Registry（Domain 层）写死，Gateway 不暴露队列选择 API。
 queues:
   critical: 6
   default: 3
   low: 1
+
+# email 节 — Epic 4 新增，供 email:send 出站任务使用。
+# 凭据只在进程内使用，不写入任务 payload；Handler 层负责脱敏日志。
+# 空 username + password 表示未配置 SMTP 认证（适配器侧需判断）。
+# template_dir 相对进程工作目录（容器内为 /app）；模板文件名规则为 <template_id>.html。
+# Compose 已将宿主机 ./templates 只读挂载到 worker 的 /app/templates，改模板无需重建镜像。
+# ssl 为连接加密方式：true = 隐式 TLS（SMTPS，典型端口 465，连接建立即握手）；
+#                     false = 明文连接后按服务器能力 STARTTLS（典型端口 587）。
+email:
+  host: smtp.example.internal
+  port: 587
+  username: ""
+  password: ""
+  from_addr: noreply@example.internal
+  template_dir: templates/email
+  idempotency_ttl: 24h
+  ssl: false
+
+# http_outbound 节 — Epic 4 新增，供 http:post 出站任务使用。
+# allowed_schemes 默认 http+https；ssrf_blacklist 为空时 Domain 层使用代码固化的内网段黑名单。
+http_outbound:
+  timeout: 30s
+  allowed_schemes:
+    - http
+    - https
+  ssrf_blacklist: []
+  idempotency_ttl: 24h

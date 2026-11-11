@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -20,7 +21,7 @@ type taskServer interface {
 	Shutdown()
 }
 
-// Worker 是 Asynq 消费入口适配器，负责解信封、按注册表分发并输出基线日志。
+// Worker 是 Asynq 消费入口适配器，负责解信封、按注册表分发、错误分类（Permanent→SkipRetry）并输出基线日志。
 type Worker struct {
 	server          taskServer
 	logger          port.Logger
@@ -83,51 +84,68 @@ func (w *Worker) Run(ctx context.Context) error {
 	return nil
 }
 
-// buildMux 按注册表注册任务类型；未注册的类型由 Asynq 返回 not found 错误。
+// buildMux 按注册表注册已知任务类型；对未注册的 task_type，通过 middleware 接管 "not found"
+// handler 让它也走 Worker.handle（Lookup 检查返回 PermanentError → SkipRetry，直达 dead，
+// 避免 Asynq 默认把未注册类型按可恢复错误重试 5 次）。
 func (w *Worker) buildMux() *asynq.ServeMux {
 	mux := asynq.NewServeMux()
 	for _, taskType := range w.registry.Types() {
 		mux.HandleFunc(string(taskType), w.handle)
 	}
+	// middleware：把 ServeMux 返回的 "not found" handler 替换为同一个 w.handle，
+	// 从而让未注册类型也能走 PermanentError → SkipRetry 路径。
+	mux.Use(func(next asynq.Handler) asynq.Handler {
+		return asynq.HandlerFunc(func(ctx context.Context, task *asynq.Task) error {
+			_, pattern := mux.Handler(task)
+			if pattern == "" {
+				// pattern 为空 = 没有任何 pattern 匹配到 = ServeMux 给了 NotFoundHandler。
+				// 接管它，让同一份 handle 执行 Lookup → PermanentError → SkipRetry。
+				return w.handle(ctx, task)
+			}
+			return next.ProcessTask(ctx, task)
+		})
+	})
 	return mux
 }
 
-// handle 统一处理信封、日志与分发，任务业务逻辑不直接接触 Asynq 类型。
+// handle 统一处理信封、错误分类与日志，任务业务逻辑由 Definition.Handler 直接调用。
+// 错误分类：
+//   - 信封 decode/validate 失败、未注册 task_type、Handler 为 nil → PermanentError → asynq.SkipRetry（直达 dead）
+//   - Handler 返回普通 error → Asynq 默认指数退避重试
 func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 	w.inFlight.Add(1)
 	defer w.inFlight.Add(-1)
 
 	taskID, _ := asynq.GetTaskID(ctx)
 	queue, _ := asynq.GetQueueName(ctx)
-	retryCount, _ := asynq.GetRetryCount(ctx)
 
 	fields := []port.Field{
 		port.F("task_id", taskID),
 		port.F("task_type", asynqTask.Type()),
 		port.F("queue", queue),
-		port.F("retry_count", retryCount),
 	}
 	startedAt := time.Now()
 
 	definition, ok := w.registry.Lookup(task.Type(asynqTask.Type()))
 	if !ok {
-		err := fmt.Errorf("task type %q is not registered", asynqTask.Type())
-		w.logger.Error("task failed", append(fields, port.F("error", err))...)
-		return err
+		// 未注册 task_type（防御兜底：正常 Gateway 已在 story 2.2 拦截）→ 永久失败、不重试。
+		wrapped := task.NewPermanent(fmt.Errorf("task type %q is not registered", asynqTask.Type()))
+		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		return asynq.SkipRetry
 	}
 
-	var envelope task.Envelope
-	if err := json.Unmarshal(asynqTask.Payload(), &envelope); err != nil {
-		wrapped := fmt.Errorf("decode task envelope: %w", err)
-		w.logger.Error("task failed",
-			append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
-		return wrapped
+	envelope, err := decodeEnvelope(asynqTask.Payload())
+	if err != nil {
+		// 信封格式错误，不可能通过重试修复 → 永久失败。
+		wrapped := task.NewPermanent(fmt.Errorf("decode task envelope: %w", err))
+		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		return asynq.SkipRetry
 	}
 	if err := envelope.Validate(); err != nil {
-		wrapped := fmt.Errorf("validate task envelope: %w", err)
-		w.logger.Error("task failed",
-			append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
-		return wrapped
+		// 信封结构校验失败，不可能通过重试修复 → 永久失败。
+		wrapped := task.NewPermanent(fmt.Errorf("validate task envelope: %w", err))
+		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		return asynq.SkipRetry
 	}
 
 	fields = append(fields, port.F("producer_id", envelope.ProducerID))
@@ -135,34 +153,71 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 		fields = append(fields, port.F("correlation_id", envelope.CorrelationID))
 	}
 
-	if err := w.dispatch(definition, envelope); err != nil {
-		w.logger.Error("task failed",
-			append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", err))...)
+	// Handler 为 nil（注册表定义了任务类型但没有注入 Handler）→ 视为业务缺失，永久失败。
+	if definition.Handler == nil {
+		wrapped := task.NewPermanent(fmt.Errorf("task type %q has no registered handler", definition.Type))
+		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		return asynq.SkipRetry
+	}
+
+	// context.WithTimeout 安全网：与 Gateway 侧 asynq.Timeout(definition.Timeout) 用同一个值，
+	// 确保 Handler 总能拿到带 deadline 的 ctx。Asynq Server 层面的 timeout 会取消 context，
+	// Worker 这里再加一层 Go 原生 WithTimeout 让行为独立于 Asynq 版本。
+	timeoutCtx, cancel := context.WithTimeout(ctx, definition.Timeout)
+	defer cancel()
+
+	if err := definition.Handler(timeoutCtx, envelope); err != nil {
+		// deadline_exceeded 标记：context 超时取消是可恢复错误（下游慢不是永久不可用），
+		// Worker 不把它分类为 PermanentError，走 Asynq 指数退避重试。
+		isTimeout := errors.Is(err, context.DeadlineExceeded)
+
+		// Handler 内部可以返回 PermanentError 或普通 error：
+		//   - PermanentError → SkipRetry，直达 dead（不重试、不输出 WARN）
+		//   - 普通 error     → 原样返回，Asynq 走指数退避重试；即将耗尽时输出 WARN
+		logFields := append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", err))
+		if isTimeout {
+			logFields = append(logFields, port.F("deadline_exceeded", true))
+		}
+
+		if task.IsPermanent(err) {
+			w.logger.Error("task failed (permanent)", logFields...)
+			return asynq.SkipRetry
+		}
+
+		// 可恢复错误路径：即将耗尽重试次数时输出 WARN，方便运维提前发现重试风暴。
+		// WARN 条件：retry_count >= max_retry - 1（最后一次重试前或之后）。
+		retryCount, _ := asynq.GetRetryCount(ctx)
+		maxRetry := definition.MaxRetry
+		if retryCount >= maxRetry-1 {
+			w.logger.Warn("task exhausting retries",
+				append(fields,
+					port.F("retry_count", retryCount),
+					port.F("max_retry", maxRetry),
+					port.F("elapsed_ms", elapsedMillis(startedAt)),
+				)...,
+			)
+		}
+
+		w.logger.Error("task failed", logFields...)
 		return err
 	}
 
-	w.logger.Info("task completed",
-		append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)))...)
+	w.logger.Info("task completed", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)))...)
 	return nil
 }
 
-// dispatch 根据注册表定义调用对应任务处理器。
-func (w *Worker) dispatch(definition task.Definition, envelope task.Envelope) error {
-	switch definition.Type {
-	case task.TypeSystemPing:
-		return w.handlePing(envelope)
-	default:
-		return fmt.Errorf("task type %q has no handler", definition.Type)
+// decodeEnvelope 解析 Envelope；把 json.Unmarshal 的错误转为信封级错误（信封格式问题属 Permanent 范畴）。
+func decodeEnvelope(payload []byte) (task.Envelope, error) {
+	var env task.Envelope
+	if err := jsonUnmarshal(payload, &env); err != nil {
+		return task.Envelope{}, err
 	}
+	return env, nil
 }
 
-// handlePing 解析 system:ping 的业务载荷；非法载荷交由 Asynq 默认重试策略处理。
-func (w *Worker) handlePing(envelope task.Envelope) error {
-	var payload task.PingPayload
-	if err := json.Unmarshal(envelope.Data, &payload); err != nil {
-		return fmt.Errorf("decode %s payload: %w", task.TypeSystemPing, err)
-	}
-	return nil
+// jsonUnmarshal 把 encoding/json.Unmarshal 抽成变量，便于单测替换（Worker 适配器单元测试需要 mock）。
+var jsonUnmarshal = func(data []byte, v any) error {
+	return json.Unmarshal(data, v)
 }
 
 func elapsedMillis(startedAt time.Time) int64 {

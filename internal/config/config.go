@@ -16,29 +16,93 @@ import (
 // DefaultPath 是进程默认读取的配置文件路径，相对于启动时的工作目录。
 const DefaultPath = "configs/config.yaml"
 
-// 默认值遵循项目已确认的基线：优雅关闭 30s、默认队列 default、日志级别 info。
+// 默认值遵循项目已确认的基线：优雅关闭 30s、默认队列 default、日志级别 info、payload 上限 1MB、限流 100 rps。
 const (
-	defaultQueue      = "default"
-	defaultShutdown   = 30 * time.Second
-	defaultLogLevel   = "info"
-	defaultListenAddr = "127.0.0.1:8080"
+	defaultQueue           = "default"
+	defaultShutdown        = 30 * time.Second
+	defaultLogLevel        = "info"
+	defaultListenAddr      = "127.0.0.1:8080"
+	defaultMaxPayloadBytes = 1048576 // 1 MiB
+	defaultRateLimitRPS    = 100
+	defaultIdempotencyTTL  = 5 * time.Minute
 )
 
-// GatewayConfig 是 gateway 子命令的 HTTP 监听配置。
+// GatewayConfig 是 gateway 子命令的 HTTP 监听、认证与限流配置。
 type GatewayConfig struct {
-	ListenAddr string
+	ListenAddr      string
+	Auth            GatewayAuthConfig
+	MaxPayloadBytes int
+	RateLimit       GatewayRateLimitConfig
+	Idempotency     GatewayIdempotencyConfig
+}
+
+// GatewayIdempotencyConfig 描述幂等窗口；同一 producer + task_type + key 在 TTL 内返回首次结果。
+type GatewayIdempotencyConfig struct {
+	TTL time.Duration
+}
+
+// GatewayRateLimitConfig 描述每个 producer 独立的进程内令牌桶配额。
+// RPS 为令牌补充速率，Burst 为桶容量；多副本部署时每个副本各自限流（epic 已接受的局限）。
+type GatewayRateLimitConfig struct {
+	RPS   int
+	Burst int
+}
+
+// GatewayAuthConfig 描述 Producer 认证配置；Key 只存 SHA-256 哈希，不存明文。
+type GatewayAuthConfig struct {
+	Producers []ProducerConfig
+}
+
+// ProducerConfig 是一个生产者的认证条目；v1 不支持热更新，吊销需重启。
+type ProducerConfig struct {
+	ID        string
+	KeySHA256 string
+	Active    bool
 }
 
 // Config 是进程启动所需的强类型配置。
 type Config struct {
 	Redis           asynq.RedisClientOpt
 	Gateway         GatewayConfig
+	Email           EmailConfig
+	HTTPOutbound    HTTPOutboundConfig
 	Concurrency     int
 	Queues          map[string]int
 	DefaultQueue    string
 	ShutdownTimeout time.Duration
 	LogLevel        zapcore.Level
 }
+
+// EmailConfig 描述 email:send 任务的 SMTP 出站与模板目录配置。
+// 凭据只在进程内使用，不写进任务 payload；模板文件从 template_dir 加载。
+type EmailConfig struct {
+	Host           string
+	Port           int
+	Username       string
+	Password       string // 敏感值，绝不进入日志或任务 payload
+	FromAddr       string
+	TemplateDir    string
+	IdempotencyTTL time.Duration
+	// SSL 为 true 时使用隐式 TLS（SMTPS，典型端口 465）；false 时按需 STARTTLS（典型端口 587）。
+	SSL bool
+}
+
+// HTTPOutboundConfig 描述 http:post 任务的 HTTP 出站与 SSRF 防护配置。
+// AllowedSchemes 默认 http 和 https；SSRF 黑名单在代码中固化，配置文件允许覆盖。
+type HTTPOutboundConfig struct {
+	Timeout        time.Duration
+	AllowedSchemes []string
+	SSRFBlacklist  []string
+	IdempotencyTTL time.Duration
+}
+
+// 默认值（SMTP 端口 587、出站超时 30s、幂等 TTL 24h、允许协议 http+https）。
+const (
+	defaultEmailPort           = 587
+	defaultHTTPOutboundTimeout = 30 * time.Second
+	defaultHTTPOutboundSchemes = "http,https"
+	defaultOutboundIdempTTL    = 24 * time.Hour
+)
 
 // fileConfig 与 configs/config.yaml 的结构一一对应，只负责承载原始值。
 type fileConfig struct {
@@ -54,7 +118,22 @@ type fileConfig struct {
 		DB       int    `yaml:"db"`
 	} `yaml:"redis"`
 	Gateway struct {
-		ListenAddr string `yaml:"listen_addr"`
+		ListenAddr      string `yaml:"listen_addr"`
+		MaxPayloadBytes int    `yaml:"max_payload_bytes"`
+		Auth            struct {
+			Producers []struct {
+				ID        string `yaml:"id"`
+				KeySHA256 string `yaml:"key_sha256"`
+				Active    bool   `yaml:"active"`
+			} `yaml:"producers"`
+		} `yaml:"auth"`
+		RateLimit struct {
+			RPS   int `yaml:"rps"`
+			Burst int `yaml:"burst"`
+		} `yaml:"rate_limit"`
+		Idempotency struct {
+			TTL string `yaml:"ttl"`
+		} `yaml:"idempotency"`
 	} `yaml:"gateway"`
 	Worker struct {
 		Concurrency     int    `yaml:"concurrency"`
@@ -62,6 +141,22 @@ type fileConfig struct {
 		DefaultQueue    string `yaml:"default_queue"`
 	} `yaml:"worker"`
 	Queues map[string]int `yaml:"queues"`
+	Email  struct {
+		Host           string `yaml:"host"`
+		Port           int    `yaml:"port"`
+		Username       string `yaml:"username"`
+		Password       string `yaml:"password"`
+		FromAddr       string `yaml:"from_addr"`
+		TemplateDir    string `yaml:"template_dir"`
+		IdempotencyTTL string `yaml:"idempotency_ttl"`
+		SSL            bool   `yaml:"ssl"`
+	} `yaml:"email"`
+	HTTPOutbound struct {
+		Timeout        string   `yaml:"timeout"`
+		AllowedSchemes []string `yaml:"allowed_schemes"`
+		SSRFBlacklist  []string `yaml:"ssrf_blacklist"`
+		IdempotencyTTL string   `yaml:"idempotency_ttl"`
+	} `yaml:"http_outbound"`
 }
 
 // Load 读取并校验 YAML 配置文件；路径为空时使用 DefaultPath。
@@ -125,12 +220,45 @@ func (raw fileConfig) toConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	producers, err := parseProducers(raw.Gateway.Auth.Producers)
+	if err != nil {
+		return Config{}, err
+	}
+
+	maxPayloadBytes := raw.Gateway.MaxPayloadBytes
+	if maxPayloadBytes == 0 {
+		maxPayloadBytes = defaultMaxPayloadBytes
+	}
+	if maxPayloadBytes < 1 {
+		return Config{}, fmt.Errorf("gateway.max_payload_bytes must be >= 1, got %d", maxPayloadBytes)
+	}
+
+	rateLimit, err := parseRateLimit(raw.Gateway.RateLimit.RPS, raw.Gateway.RateLimit.Burst)
+	if err != nil {
+		return Config{}, err
+	}
+
+	idempotencyTTL, err := parseIdempotencyTTL(raw.Gateway.Idempotency.TTL)
+	if err != nil {
+		return Config{}, err
+	}
+
 	defaultQueueName := strings.TrimSpace(raw.Worker.DefaultQueue)
 	if defaultQueueName == "" {
 		defaultQueueName = defaultQueue
 	}
 	if _, ok := queues[defaultQueueName]; !ok {
 		return Config{}, fmt.Errorf("worker.default_queue %q must be one of the configured queues", defaultQueueName)
+	}
+
+	email, err := parseEmailConfig(raw.Email)
+	if err != nil {
+		return Config{}, err
+	}
+
+	httpOutbound, err := parseHTTPOutboundConfig(raw.HTTPOutbound)
+	if err != nil {
+		return Config{}, err
 	}
 
 	return Config{
@@ -142,13 +270,61 @@ func (raw fileConfig) toConfig() (Config, error) {
 		},
 		Gateway: GatewayConfig{
 			ListenAddr: listenAddr,
+			Auth: GatewayAuthConfig{
+				Producers: producers,
+			},
+			MaxPayloadBytes: maxPayloadBytes,
+			RateLimit:       rateLimit,
+			Idempotency: GatewayIdempotencyConfig{
+				TTL: idempotencyTTL,
+			},
 		},
+		Email:           email,
+		HTTPOutbound:    httpOutbound,
 		Concurrency:     concurrency,
 		Queues:          queues,
 		DefaultQueue:    defaultQueueName,
 		ShutdownTimeout: shutdown,
 		LogLevel:        level,
 	}, nil
+}
+
+// parseRateLimit 校验 gateway.rate_limit：rps 为 0 时取默认 100，burst 为 0 时取 rps；负值直接拒绝。
+func parseRateLimit(rawRPS, rawBurst int) (GatewayRateLimitConfig, error) {
+	rps := rawRPS
+	if rps == 0 {
+		rps = defaultRateLimitRPS
+	}
+	if rps < 0 {
+		return GatewayRateLimitConfig{}, fmt.Errorf("gateway.rate_limit.rps must be >= 1, got %d", rawRPS)
+	}
+
+	burst := rawBurst
+	if burst == 0 {
+		burst = rps
+	}
+	if burst < 0 {
+		return GatewayRateLimitConfig{}, fmt.Errorf("gateway.rate_limit.burst must be >= 1, got %d", rawBurst)
+	}
+
+	return GatewayRateLimitConfig{RPS: rps, Burst: burst}, nil
+}
+
+// parseIdempotencyTTL 校验 gateway.idempotency.ttl；为空时使用默认 5m，非正数直接拒绝。
+func parseIdempotencyTTL(raw string) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultIdempotencyTTL, nil
+	}
+
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("gateway.idempotency.ttl must be a valid duration such as 5m: %w", err)
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("gateway.idempotency.ttl must be positive, got %q", value)
+	}
+	return duration, nil
 }
 
 // parseListenAddr 校验 gateway.listen_addr 是否为合法的 host:port；为空时使用默认值。
@@ -227,4 +403,181 @@ func parseQueues(raw map[string]int) (map[string]int, error) {
 		queues[trimmed] = weight
 	}
 	return queues, nil
+}
+
+// parseProducers 校验 gateway.auth.producers：id 非空且唯一、key_sha256 为 64 位小写十六进制且唯一、至少一个 active。
+//
+// Key 只存 SHA-256 哈希，这里只校验格式与唯一性，不校验与任何明文的对应关系。
+// key_sha256 重复会让认证无法确定绑定关系（同一 Key 对应多个 producer），因此启动即拒绝。
+func parseProducers(raw []struct {
+	ID        string `yaml:"id"`
+	KeySHA256 string `yaml:"key_sha256"`
+	Active    bool   `yaml:"active"`
+}) ([]ProducerConfig, error) {
+	producers := make([]ProducerConfig, 0, len(raw))
+	seenIDs := make(map[string]struct{}, len(raw))
+	seenKeyHashes := make(map[string]struct{}, len(raw))
+	hasActive := false
+
+	for i, p := range raw {
+		id := strings.TrimSpace(p.ID)
+		if id == "" {
+			return nil, fmt.Errorf("gateway.auth.producers[%d].id must not be empty", i)
+		}
+		if _, exists := seenIDs[id]; exists {
+			return nil, fmt.Errorf("gateway.auth.producers id %q must be unique", id)
+		}
+		seenIDs[id] = struct{}{}
+
+		keyHash := strings.TrimSpace(p.KeySHA256)
+		if !isValidSHA256Hex(keyHash) {
+			return nil, fmt.Errorf("gateway.auth.producers[%d].key_sha256 must be a 64-character lowercase hex string", i)
+		}
+		if _, exists := seenKeyHashes[keyHash]; exists {
+			return nil, fmt.Errorf("gateway.auth.producers[%d].key_sha256 must be unique", i)
+		}
+		seenKeyHashes[keyHash] = struct{}{}
+
+		if p.Active {
+			hasActive = true
+		}
+
+		producers = append(producers, ProducerConfig{
+			ID:        id,
+			KeySHA256: keyHash,
+			Active:    p.Active,
+		})
+	}
+
+	if !hasActive {
+		return nil, fmt.Errorf("gateway.auth.producers must define at least one active producer")
+	}
+
+	return producers, nil
+}
+
+// isValidSHA256Hex 判断字符串是否为 64 个小写十六进制字符。
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseEmailConfig 校验 email 节的 SMTP 与模板目录配置。
+// Host/FromAddr 非空必填；Port 为 0 时取默认 587；IdempotencyTTL 为空取默认 24h；
+// Username+Password 同时缺失时标记为未配置（适配器侧需判断）；TemplateDir 仅检查非空（实际存在性交给 Handler 运行时报 PermanentError）。
+// SSL 为 true 表示隐式 TLS（SMTPS，典型 465），false 表示明文连接后按需 STARTTLS（典型 587）。
+func parseEmailConfig(raw struct {
+	Host           string `yaml:"host"`
+	Port           int    `yaml:"port"`
+	Username       string `yaml:"username"`
+	Password       string `yaml:"password"`
+	FromAddr       string `yaml:"from_addr"`
+	TemplateDir    string `yaml:"template_dir"`
+	IdempotencyTTL string `yaml:"idempotency_ttl"`
+	SSL            bool   `yaml:"ssl"`
+}) (EmailConfig, error) {
+	host := strings.TrimSpace(raw.Host)
+	if host == "" {
+		return EmailConfig{}, fmt.Errorf("email.host must not be empty")
+	}
+	fromAddr := strings.TrimSpace(raw.FromAddr)
+	if fromAddr == "" {
+		return EmailConfig{}, fmt.Errorf("email.from_addr must not be empty")
+	}
+
+	port := raw.Port
+	if port == 0 {
+		port = defaultEmailPort
+	}
+	if port < 1 || port > 65535 {
+		return EmailConfig{}, fmt.Errorf("email.port must be between 1 and 65535, got %d", raw.Port)
+	}
+
+	idempTTL, err := parseOutboundIdempotencyTTL(raw.IdempotencyTTL)
+	if err != nil {
+		return EmailConfig{}, err
+	}
+
+	return EmailConfig{
+		Host:           host,
+		Port:           port,
+		Username:       raw.Username,
+		Password:       raw.Password, // 敏感值，原样传递，日志层负责脱敏
+		FromAddr:       fromAddr,
+		TemplateDir:    strings.TrimSpace(raw.TemplateDir),
+		IdempotencyTTL: idempTTL,
+		SSL:            raw.SSL,
+	}, nil
+}
+
+// parseHTTPOutboundConfig 校验 http_outbound 节的出站与 SSRF 防护配置。
+// Timeout 为空取默认 30s；AllowedSchemes 为空取 http+https 默认；IdempotencyTTL 为空取默认 24h；
+// SSRFBlacklist 允许空（Domain 层用代码固化默认黑名单，配置文件用于扩展覆盖）。
+func parseHTTPOutboundConfig(raw struct {
+	Timeout        string   `yaml:"timeout"`
+	AllowedSchemes []string `yaml:"allowed_schemes"`
+	SSRFBlacklist  []string `yaml:"ssrf_blacklist"`
+	IdempotencyTTL string   `yaml:"idempotency_ttl"`
+}) (HTTPOutboundConfig, error) {
+	timeout := defaultHTTPOutboundTimeout
+	if raw.Timeout != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(raw.Timeout))
+		if err != nil {
+			return HTTPOutboundConfig{}, fmt.Errorf("http_outbound.timeout must be a valid duration such as 30s: %w", err)
+		}
+		if parsed <= 0 {
+			return HTTPOutboundConfig{}, fmt.Errorf("http_outbound.timeout must be positive, got %q", raw.Timeout)
+		}
+		timeout = parsed
+	}
+
+	schemes := raw.AllowedSchemes
+	if len(schemes) == 0 {
+		schemes = []string{"http", "https"}
+	} else {
+		for i, s := range schemes {
+			schemes[i] = strings.ToLower(strings.TrimSpace(s))
+		}
+		// 至少一个 scheme
+		if len(schemes) == 0 {
+			return HTTPOutboundConfig{}, fmt.Errorf("http_outbound.allowed_schemes must define at least one scheme")
+		}
+	}
+
+	idempTTL, err := parseOutboundIdempotencyTTL(raw.IdempotencyTTL)
+	if err != nil {
+		return HTTPOutboundConfig{}, err
+	}
+
+	return HTTPOutboundConfig{
+		Timeout:        timeout,
+		AllowedSchemes: schemes,
+		SSRFBlacklist:  raw.SSRFBlacklist,
+		IdempotencyTTL: idempTTL,
+	}, nil
+}
+
+// parseOutboundIdempotencyTTL 是 email 与 http_outbound 共用的幂等 TTL 解析器。
+// 空值取默认 24h；非正数或格式非法返回错误。
+func parseOutboundIdempotencyTTL(raw string) (time.Duration, error) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return defaultOutboundIdempTTL, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("idempotency_ttl must be a valid duration such as 24h: %w", err)
+	}
+	if duration <= 0 {
+		return 0, fmt.Errorf("idempotency_ttl must be positive, got %q", value)
+	}
+	return duration, nil
 }

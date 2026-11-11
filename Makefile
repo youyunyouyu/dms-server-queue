@@ -20,3 +20,8 @@ compose-up:
 # 认证检查需先传入监控账号：DMS_QUEUE_MONITOR_USER=<u> DMS_QUEUE_MONITOR_PASSWORD=<p> make verify-baseline
 verify-baseline:
 	@bash scripts/verify-baseline
+
+# Gateway 端到端验收套件（故事 2.9）：状态码矩阵、幂等与 TTL、限流、投递延迟与日志脱敏。
+# 需先传入 Producer API Key：DMS_QUEUE_GATEWAY_API_KEY=<key> make verify-gateway
+verify-gateway:
+	@bash scripts/verify-gateway

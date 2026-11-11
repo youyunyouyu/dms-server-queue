@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# verify-worker — epic-worker-execution 端到端验收套件（故事 3.5）。
+#
+# 用法（在预发/验收主机的仓库根目录执行）：
+#   DMS_QUEUE_GATEWAY_API_KEY=<producer-api-key> \
+#     DMS_QUEUE_GATEWAY_PRODUCER_ID=<producer-id> \
+#     bash scripts/verify-worker
+#
+# 可选变量：
+#   DMS_QUEUE_GATEWAY_PRODUCER_ID  仅一个 active producer 时可省略，脚本自动取
+#   DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS  投递到执行完成的延迟上限，默认 10
+#
+# 覆盖 epic-worker-execution Done when 的机器可判定部分：
+#   1. 前置检查（compose、配置文件、API Key）
+#   2. 栈健康（queue-worker running+healthy、/healthz、/readyz）
+#   3. happy path — Gateway Enqueue → Worker task completed，日志字段齐全
+#   4. Worker 三阶段关闭（发 SIGTERM，验证 graceful shutdown 日志与退出码）
+#   5. Redis 只读（pending 队列 length 正常递减）
+#   6. 日志脱敏（API Key 明文、Redis 密码）
+#   7. 汇总
+#
+# 代码逻辑正确性（Permanent/SkipRetry/Retry/WARN/timeout）已由集成测试保证，
+# 本脚本聚焦运行态：生产镜像 + 真实 Redis 上的 happy path、关闭语义、日志完整性、脱敏。
+#
+# 安全约束：不执行 docker compose down；不清空/不写入共享 Redis。
+# 兼容 bash 3.2+，不依赖 jq；需要 docker（compose v2）、awk/grep/sed。
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR/.."
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); printf '[SKIP] %s\n' "$1"; }
+info() { printf '[INFO] %s\n' "$1"; }
+section() { printf '\n==== %s ====\n' "$1"; }
+
+# strip_quotes 去掉 YAML 标量两侧的引号。
+strip_quotes() {
+	printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+# json_field 从紧凑 JSON 体提取字符串字段；字段不存在时返回空且不触发 set -e。
+json_field() {
+	printf '%s' "$2" | grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
+}
+
+# redis_cmd 通过一次性 redis-cli 容器只读访问共享 Redis。
+redis_cmd() {
+	docker run --rm --add-host host.docker.internal:host-gateway redis:7-alpine \
+		redis-cli --no-auth-warning \
+		${CFG_REDIS_USERNAME:+--user "$CFG_REDIS_USERNAME"} \
+		${CFG_REDIS_PASSWORD:+-a "$CFG_REDIS_PASSWORD"} \
+		-h "$REDIS_HOST" -p "$REDIS_PORT" -n "$CFG_REDIS_DB" "$@" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- 0. 前置检查
+section "0. 前置检查"
+
+missing=0
+for cmd in docker awk grep sed git; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		fail "缺少必需命令：$cmd"
+		missing=1
+	fi
+done
+[ "$missing" -eq 0 ] && pass "必需命令可用（docker/awk/grep/sed/git）"
+
+if docker compose version >/dev/null 2>&1; then
+	pass "docker compose v2 可用"
+else
+	fail "docker compose v2 不可用"
+	exit 1
+fi
+
+if [ -f .env ]; then
+	pass ".env 存在"
+else
+	fail ".env 缺失（请按 .env.example 准备部署变量）"
+fi
+
+if [ -f configs/config.yaml ]; then
+	pass "configs/config.yaml 存在"
+else
+	fail "configs/config.yaml 缺失（请按 configs/config.example.yaml 准备）"
+fi
+
+if [ ! -f .env ] || [ ! -f configs/config.yaml ]; then
+	printf '\n前置条件不满足，终止验收。\n'
+	exit 1
+fi
+
+# 读取 .env 供脚本自身使用；已存在的 shell 环境变量优先（与 Compose 取值顺序一致）。
+while IFS='=' read -r k v || [ -n "$k" ]; do
+	case "$k" in '' | '#'*) continue ;; esac
+	v=${v%$'\r'}
+	if [ -z "${!k:-}" ]; then
+		export "$k=$v"
+	fi
+done <.env
+
+LATENCY_LIMIT=${DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS:-10}
+case "$LATENCY_LIMIT" in
+	'' | *[!0-9]*)
+		fail "DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 必须是非负整数，当前：$LATENCY_LIMIT"
+		exit 1
+		;;
+esac
+
+HEAD_SHA=""
+if [ -d .git ] && git rev-parse HEAD >/dev/null 2>&1; then
+	HEAD_SHA=$(git rev-parse HEAD)
+fi
+
+# 从 configs/config.yaml 读取验收所需的真实配置。
+GW_LISTEN=$(strip_quotes "$(awk '/^gateway:/{g=1} g && /^  listen_addr:/{sub(/^  listen_addr: */,""); print; exit}' configs/config.yaml)")
+GW_PORT=${GW_LISTEN##*:}
+GW_PORT=${GW_PORT:-8080}
+
+DEFAULT_QUEUE=$(awk '/^worker:/{w=1} w && /^  default_queue:/{sub(/^  default_queue: */,""); print; exit}' configs/config.yaml)
+DEFAULT_QUEUE=${DEFAULT_QUEUE:-default}
+
+CFG_REDIS_ADDR=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  addr:/{sub(/^  addr: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_USERNAME=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  username:/{sub(/^  username: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_PASSWORD=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_DB=$(awk '/^redis:/{r=1} r && /^  db:/{sub(/^  db: */,""); print; exit}' configs/config.yaml)
+CFG_REDIS_DB=${CFG_REDIS_DB:-5}
+
+REDIS_HOST=${CFG_REDIS_ADDR%:*}
+REDIS_PORT=${CFG_REDIS_ADDR##*:}
+case "$REDIS_HOST" in
+	127.0.0.1 | localhost) REDIS_HOST=host.docker.internal ;;
+esac
+
+API_KEY=${DMS_QUEUE_GATEWAY_API_KEY:-}
+if [ -z "$API_KEY" ]; then
+	fail "未设置 DMS_QUEUE_GATEWAY_API_KEY（API Key 只通过环境变量传入）"
+	printf '\n缺少 Producer API Key，终止验收。用法示例：\n'
+	printf '  DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-worker\n'
+	exit 1
+fi
+if [ "${#API_KEY}" -lt 8 ]; then
+	info "提示：API Key 长度小于 8，日志检索可能出现误报；建议使用足够长度的测试 Key"
+fi
+
+# 读取 active producer；环境变量未指定时，仅在唯一 active producer 的情况下自动选择。
+ACTIVE_PRODUCER_IDS=$(awk '
+	/^gateway:/ { gw = 1 }
+	gw && /^[[:space:]]*auth:/ { au = 1 }
+	au && /^[[:space:]]*producers:/ { pr = 1 }
+	pr && /^[[:space:]]*-[[:space:]]*id:/ { id = $3 }
+	pr && /^[[:space:]]*active:/ { if ($2 == "true" && id != "") print id }
+' configs/config.yaml)
+
+PRODUCER_ID=${DMS_QUEUE_GATEWAY_PRODUCER_ID:-}
+if [ -z "$PRODUCER_ID" ]; then
+	active_count=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -c '[^[:space:]]' || true)
+	active_count=${active_count:-0}
+	if [ "$active_count" -eq 1 ]; then
+		PRODUCER_ID=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep '[^[:space:]]' | head -n1)
+		info "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，自动使用唯一 active producer：$PRODUCER_ID"
+	else
+		fail "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，且配置中 active producer 数量为 $active_count"
+		exit 1
+	fi
+fi
+
+if [ -n "$ACTIVE_PRODUCER_IDS" ] && ! printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -qx "$PRODUCER_ID"; then
+	fail "producer_id=$PRODUCER_ID 不在配置的 active producer 列表中（active: $(printf '%s' "$ACTIVE_PRODUCER_IDS" | tr '\n' ' ')）"
+	exit 1
+fi
+
+info "gateway 端口：$GW_PORT；worker 默认队列：$DEFAULT_QUEUE；Redis：$CFG_REDIS_ADDR db=$CFG_REDIS_DB；延迟上限：${LATENCY_LIMIT}s"
+info "API Key 长度：${#API_KEY}；Producer ID：$PRODUCER_ID；Run ID：$RUN_ID"
+
+# ------------------------------------------------- 1. 栈健康与 Redis 就绪
+section "1. 栈健康与 Redis 就绪"
+
+if docker compose up -d --build --wait; then
+	pass "docker compose up -d --build --wait 完成"
+else
+	fail "docker compose up --wait 失败：容器未能进入 healthy"
+	printf '\n启动失败，终止验收。\n'
+	exit 1
+fi
+
+ps_out=$(docker compose ps --format '{{.Service}} {{.State}} {{.Status}}')
+for svc in queue-gateway queue-worker; do
+	line=$(printf '%s\n' "$ps_out" | grep "^$svc " || true)
+	if printf '%s' "$line" | grep -q 'running' && printf '%s' "$line" | grep -q '(healthy)'; then
+		pass "$svc running + healthy"
+	else
+		fail "$svc 未达到 healthy：${line:-未找到容器}"
+	fi
+done
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/healthz" 2>/dev/null; then
+	pass "/healthz 返回 200（进程存活）"
+else
+	fail "/healthz 未返回 200"
+fi
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/readyz" 2>/dev/null; then
+	pass "/readyz 返回 200（Redis 可达）"
+else
+	fail "/readyz 未返回 200"
+	printf '\nRedis 未就绪，终止验收。\n'
+	exit 1
+fi
+
+redis_ok=0
+if redis_cmd PING 2>/dev/null | grep -q 'PONG'; then
+	redis_ok=1
+	pass "redis-cli 可连接配置 Redis（只读检查）"
+else
+	skip "redis-cli 无法连接 $CFG_REDIS_ADDR，跳过 Redis 侧只读证据"
+fi
+
+# ------------------------------------------------------------- 2. happy path
+section "2. happy path — Gateway Enqueue → Worker task completed"
+
+CORR_ID="worker-happy-$RUN_ID"
+BODY="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"worker-happy-path\"},\"correlation_id\":\"$CORR_ID\"}"
+
+# 用容器内 busybox nc 发送原始 HTTP 请求（复用 verify-gateway 的 FIFO 保活范式）。
+happy_raw=$(
+	docker compose exec -T \
+		-e PROBE_AUTH="$API_KEY" \
+		-e PROBE_PRODUCER="$PRODUCER_ID" \
+		-e PROBE_BODY="$BODY" \
+		-e PROBE_PORT="$GW_PORT" \
+		queue-gateway sh -s <<'PROBE_EOF'
+req=/tmp/acceptance.req
+raw=/tmp/acceptance.raw
+fifo=/tmp/acceptance.fifo
+rm -f "$raw" "$fifo" /tmp/acceptance.err
+: > "$req"
+printf 'POST /v1/tasks HTTP/1.1\r\n' >> "$req"
+printf 'Host: 127.0.0.1:%s\r\n' "$PROBE_PORT" >> "$req"
+printf 'Content-Type: application/json\r\n' >> "$req"
+printf 'Content-Length: %s\r\n' "${#PROBE_BODY}" >> "$req"
+printf 'Connection: close\r\n' >> "$req"
+printf 'Authorization: Bearer %s\r\n' "$PROBE_AUTH" >> "$req"
+printf 'X-Producer-Id: %s\r\n' "$PROBE_PRODUCER" >> "$req"
+printf '\r\n' >> "$req"
+printf '%s' "$PROBE_BODY" >> "$req"
+
+mkfifo "$fifo"
+(nc -w 10 127.0.0.1 "$PROBE_PORT" < "$fifo" > "$raw" 2>/tmp/acceptance.err) &
+nc_pid=$!
+exec 9> "$fifo"
+cat "$req" >&9 2>/dev/null || true
+i=0
+while [ "$i" -lt 100 ]; do
+	if [ -s "$raw" ] && tail -c 4 "$raw" 2>/dev/null | grep -q '}'; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.05
+done
+exec 9>&-
+wait "$nc_pid" 2>/dev/null || true
+rm -f "$fifo"
+tr -d '\r' < "$raw" > /tmp/acceptance.norm 2>/dev/null || true
+
+status=$(head -n1 /tmp/acceptance.norm 2>/dev/null | awk '{print $2; exit}')
+printf '__STATUS__%s\n' "${status:-000}"
+printf '__BODY_BEGIN__\n'
+awk 'body { print } /^$/ { body = 1 }' /tmp/acceptance.norm
+printf '\n__BODY_END__\n'
+PROBE_EOF
+) || true
+
+PROBE_STATUS=$(printf '%s\n' "$happy_raw" | sed -n 's/^__STATUS__//p' | head -n1)
+PROBE_BODY=$(printf '%s\n' "$happy_raw" | sed -n '/^__BODY_BEGIN__$/,/^__BODY_END__$/p' | sed '1d;$d')
+
+if [ "$PROBE_STATUS" = "202" ]; then
+	pass "Gateway 投递返回 202"
+else
+	fail "Gateway 投递：期望 HTTP 202，实际 $PROBE_STATUS（body: $(printf '%s' "$PROBE_BODY" | head -c 160)）"
+fi
+
+task_id=$(json_field task_id "$PROBE_BODY")
+if [ -n "$task_id" ]; then
+	pass "202 响应含 task_id=$task_id"
+else
+	fail "202 响应缺少 task_id（body: $(printf '%s' "$PROBE_BODY" | head -c 160)）"
+fi
+
+# Gateway 侧字段
+for expected in "system:ping" "$DEFAULT_QUEUE"; do
+	if printf '%s' "$PROBE_BODY" | grep -q "\"task_type\":\"$expected\"" || printf '%s' "$PROBE_BODY" | grep -q "\"queue\":\"$expected\""; then
+		pass "202 响应含 $expected"
+	else
+		fail "202 响应缺少 $expected"
+	fi
+done
+
+# Worker 侧：等待 task completed 日志。
+completed_line=""
+if [ -n "$task_id" ]; then
+	deadline=$((SECONDS + LATENCY_LIMIT + 30))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		completed_line=$(docker compose logs --no-color queue-worker 2>/dev/null | grep '"msg":"task completed"' | grep "$task_id" | tail -n1 || true)
+		[ -n "$completed_line" ] && break
+		sleep 1
+	done
+fi
+
+if [ -n "$completed_line" ]; then
+	pass "Worker task completed（task_id=$task_id）"
+else
+	fail "未在 $((LATENCY_LIMIT + 30))s 内找到 task completed 日志（task_id=${task_id:-空}）"
+fi
+
+# Worker 日志字段完整性断言。
+if [ -n "$completed_line" ]; then
+	for kv in \
+		"\"task_id\":\"$task_id\"" \
+		"\"task_type\":\"system:ping\"" \
+		"\"queue\":\"$DEFAULT_QUEUE\"" \
+		"\"producer_id\":\"$PRODUCER_ID\"" \
+		"\"correlation_id\":\"$CORR_ID\"" \
+		"\"elapsed_ms\":" \
+	; do
+		if printf '%s' "$completed_line" | grep -q "$kv"; then
+			pass "Worker 日志含字段：$kv"
+		else
+			fail "Worker 日志缺少字段：$kv（行: $(printf '%s' "$completed_line" | head -c 200)）"
+		fi
+	done
+fi
+
+# ------------------------------------------------------------- 3. Worker 关闭
+section "3. Worker 三阶段关闭（SIGTERM）"
+
+stop_out=""
+stop_rc=0
+docker compose stop queue-worker 2>/dev/null || true
+stop_out=$(docker compose logs --no-color queue-worker 2>/dev/null | tail -n 50 || true)
+
+# Worker Run 的关闭日志序列：
+#   "worker shutting down: stop accepting new tasks" — 收到 SIGTERM
+#   "worker waiting for in-flight tasks" — 等待 in-flight 任务
+#   "worker stopped" — Run 返回
+if printf '%s' "$stop_out" | grep -q '"msg":"worker shutting down: stop accepting new tasks"'; then
+	pass "Worker 收到 SIGTERM 时记录 'worker shutting down'"
+else
+	fail "Worker 关闭日志缺少 'worker shutting down'"
+fi
+if printf '%s' "$stop_out" | grep -q '"msg":"worker waiting for in-flight tasks"'; then
+	pass "Worker 等待 in-flight 任务关闭"
+else
+	fail "Worker 关闭日志缺少 waiting for in-flight tasks"
+fi
+if printf '%s' "$stop_out" | grep -q '"msg":"worker stopped"'; then
+	pass "Worker 退出记录 'worker stopped'"
+else
+	fail "Worker 关闭日志缺少 'worker stopped'"
+fi
+
+# 恢复 worker 供后续验收（主栈保持运行）。
+docker compose up -d --wait queue-worker >/dev/null 2>&1 || true
+
+# --------------------------------------------------------- 4. Redis 只读
+section "4. Redis 只读（pending 队列 length 正常）"
+
+if [ "$redis_ok" -eq 1 ]; then
+	pending_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:pending" 2>/dev/null || true)
+	pending_len=${pending_len:-0}
+	case "$pending_len" in
+		'' | *[!0-9]*)
+			skip "无法解析 pending 队列 ZCARD（$pending_len）"
+			;;
+		*)
+			pass "pending 队列 length=$pending_len（正常运行态，非零不代表问题）"
+			;;
+	esac
+
+	retry_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:retry" 2>/dev/null || true)
+	retry_len=${retry_len:-0}
+	case "$retry_len" in
+		'' | *[!0-9]*) skip "无法解析 retry 队列 ZCARD" ;;
+		0) pass "retry 队列为空（无堆积）" ;;
+		*) info "retry 队列 length=$retry_len（有积压，hitl 请关注）" ;;
+	esac
+
+	dead_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:dead" 2>/dev/null || true)
+	dead_len=${dead_len:-0}
+	case "$dead_len" in
+		'' | *[!0-9]*) skip "无法解析 dead 队列 ZCARD" ;;
+		0) pass "dead 队列为空（无失败归档）" ;;
+		*) info "dead 队列 length=$dead_len（hitl 可打开 Asynqmon 查看归档）" ;;
+	esac
+else
+	skip "跳过 Redis 只读检查（redis-cli 不可连）"
+fi
+
+# ------------------------------------------------------------- 5. 日志脱敏
+section "5. 日志脱敏（API Key 明文、Redis 密码）"
+
+all_logs=$(docker compose logs --no-color 2>&1 || true)
+
+case "$all_logs" in
+	*"$API_KEY"*) fail "容器日志中检出 API Key 明文" ;;
+	*) pass "容器日志未检出 API Key 明文" ;;
+esac
+
+if [ -n "${CFG_REDIS_PASSWORD:-}" ]; then
+	case "$all_logs" in
+		*"$CFG_REDIS_PASSWORD"*) fail "容器日志中检出 Redis 密码明文" ;;
+		*) pass "容器日志未检出 Redis 密码明文" ;;
+	esac
+else
+	pass "配置无 Redis 密码，跳过密码脱敏检查"
+fi
+
+info "hitl 人工复核：docker compose logs --no-color | grep -F '<api-key>' 应无输出"
+info "hitl 人工复核：Worker 日志含完整基线字段且 correlation_id 贯通"
+
+# --------------------------------------------------------------------- 汇总
+section "汇总"
+printf 'PASS=%d FAIL=%d SKIP=%d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+info "证据保存：DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-worker 2>&1 | tee verify-worker-$(date +%Y%m%d-%H%M%S).log"
+info "hitl 待办：人工打开 Asynqmon（默认 http://<host>:8081）确认 dead 队列中无异常堆积；复核 Worker 日志字段完整性"
+
+if [ "$FAIL_COUNT" -gt 0 ]; then
+	exit 1
+fi

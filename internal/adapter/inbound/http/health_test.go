@@ -22,19 +22,34 @@ func (f *fakePinger) Ping(ctx context.Context) error {
 	return f.err
 }
 
-// fakeLogger 只记录告警次数，用于断言就绪失败留下日志。
-type fakeLogger struct {
-	warnings int
+// loggedEntry 是 fakeLogger 捕获的一条日志，用于断言日志内容与脱敏。
+type loggedEntry struct {
+	level   string
+	message string
+	fields  []port.Field
 }
 
-func (f *fakeLogger) Debug(string, ...port.Field) {}
-func (f *fakeLogger) Info(string, ...port.Field)  {}
-func (f *fakeLogger) Warn(string, ...port.Field)  { f.warnings++ }
-func (f *fakeLogger) Error(string, ...port.Field) {}
+// fakeLogger 记录告警次数与全部日志条目，用于断言失败日志与密钥脱敏。
+type fakeLogger struct {
+	warnings int
+	entries  []loggedEntry
+}
+
+func (f *fakeLogger) Debug(msg string, fields ...port.Field) { f.record("debug", msg, fields) }
+func (f *fakeLogger) Info(msg string, fields ...port.Field)  { f.record("info", msg, fields) }
+func (f *fakeLogger) Warn(msg string, fields ...port.Field) {
+	f.warnings++
+	f.record("warn", msg, fields)
+}
+func (f *fakeLogger) Error(msg string, fields ...port.Field) { f.record("error", msg, fields) }
+
+func (f *fakeLogger) record(level, msg string, fields []port.Field) {
+	f.entries = append(f.entries, loggedEntry{level: level, message: msg, fields: fields})
+}
 
 func TestHealthzIgnoresRedis(t *testing.T) {
 	pinger := &fakePinger{err: errors.New("redis is down")}
-	handler := NewHandler(pinger, &fakeLogger{})
+	handler := NewServer(pinger, &fakeLogger{}, nil, nil, 1048576, testRateLimit)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
@@ -45,7 +60,7 @@ func TestHealthzIgnoresRedis(t *testing.T) {
 }
 
 func TestReadyzSucceedsWhenRedisIsReachable(t *testing.T) {
-	handler := NewHandler(&fakePinger{}, &fakeLogger{})
+	handler := NewServer(&fakePinger{}, &fakeLogger{}, nil, nil, 1048576, testRateLimit)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
@@ -57,7 +72,7 @@ func TestReadyzSucceedsWhenRedisIsReachable(t *testing.T) {
 
 func TestReadyzReturns503WhenRedisIsUnreachable(t *testing.T) {
 	logger := &fakeLogger{}
-	handler := NewHandler(&fakePinger{err: errors.New("connection refused")}, logger)
+	handler := NewServer(&fakePinger{err: errors.New("connection refused")}, logger, nil, nil, 1048576, testRateLimit)
 
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
@@ -73,7 +88,7 @@ func TestReadyzReturns503WhenRedisIsUnreachable(t *testing.T) {
 // TestReadyzAppliesOneSecondTimeout 确保就绪探测不会无限等待 Redis。
 func TestReadyzAppliesOneSecondTimeout(t *testing.T) {
 	pinger := &fakePinger{}
-	handler := NewHandler(pinger, &fakeLogger{})
+	handler := NewServer(pinger, &fakeLogger{}, nil, nil, 1048576, testRateLimit)
 
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/readyz", nil))
 

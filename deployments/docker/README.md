@@ -83,7 +83,7 @@ docker compose ps
 
 | 服务 | 宿主机端口 | 说明 |
 |---|---|---|
-| `queue-gateway` | 无 | 只在容器内监听 `gateway.listen_addr`（默认 `127.0.0.1:8080`），投递 API 尚未开放。 |
+| `queue-gateway` | 无 | 只在容器内监听 `gateway.listen_addr`（默认 `127.0.0.1:8080`）；健康端点与 `POST /v1/tasks` 仅通过 Compose 网络访问，不发布宿主机端口。 |
 | `queue-worker` | 无 | 无入站端口。 |
 | `asynqmon` | 无 | 只在 Compose 内部网络 `expose: 8080`，不发布宿主机端口。 |
 | `asynqmon-proxy` | `${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}` | 管理面唯一入口；默认绑定宿主机回环。全部路径要求 Basic Auth。 |

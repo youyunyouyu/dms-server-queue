@@ -33,7 +33,7 @@ Start a worker:
 go run ./cmd/dms-queue worker
 ```
 
-Start the health-only gateway (optional):
+Start the gateway (health probes + delivery API):
 
 ```bash
 go run ./cmd/dms-queue gateway
@@ -49,6 +49,33 @@ In another terminal enqueue a test task:
 
 The worker should log `task completed` with `task_id`, `task_type`, `queue`,
 `producer_id`, `correlation_id` and `elapsed_ms`.
+
+## Delivery API smoke test
+
+The gateway exposes `POST /v1/tasks`. API keys are stored only as SHA-256 hashes,
+so first generate a hash for a local key and put it in
+`gateway.auth.producers[].key_sha256`:
+
+```bash
+printf 'local-demo-key' | sha256sum
+```
+
+Start the gateway, then post a task (`data` carries the task-specific payload):
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/v1/tasks \
+  -H 'Authorization: Bearer local-demo-key' \
+  -H 'X-Producer-Id: php-dms-server' \
+  -H 'Content-Type: application/json' \
+  -d '{"task_type":"system:ping","data":{"message":"hello"},"correlation_id":"demo-1","idempotency_key":"demo-1"}'
+```
+
+A successful call returns `202` with `task_id`, `queue`, `task_type` and
+`producer_id`. Repeating the same `idempotency_key` within
+`gateway.idempotency.ttl` returns the same `task_id` and does not enqueue again.
+Errors use a unified `{code, message, request_id}` body. See
+[`docs/api-contract.md`](docs/api-contract.md) for the full header, payload,
+status-code, rate-limit, idempotency and compatibility rules.
 
 ## Docker Compose deployment
 
@@ -131,6 +158,17 @@ external and is never started by this Compose file.
    DMS_QUEUE_MONITOR_USER=<user> DMS_QUEUE_MONITOR_PASSWORD=<pass> bash scripts/verify-baseline
    ```
 
+7. Gateway acceptance (staging): the one-shot suite covers the delivery contract —
+   status-code matrix (202/400/401/403/413/429/503), idempotent replay and TTL
+   expiry, delivery latency and log redaction. The Producer API key is read from
+   an environment variable only, the shared Redis is checked read-only, and the
+   temporary one-off gateway containers used for the 503 and short-TTL cases are
+   removed afterwards (the main stack keeps running for manual review):
+
+   ```bash
+   DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<producer> bash scripts/verify-gateway
+   ```
+
 All four containers should report `healthy`. Asynqmon no longer publishes a
 host port; the authenticated proxy is the only entry point. With the default
 `DMS_QUEUE_MONITOR_BIND=127.0.0.1:8091` it is loopback-only, so remote access
@@ -150,7 +188,7 @@ detect or prevent that form, so always specify `IP:PORT` explicitly.
 
 | Service | Host port | Notes |
 |---|---|---|
-| `queue-gateway` | none | Health endpoints are container-local only; the delivery API is a later stage. |
+| `queue-gateway` | none | Health probes and `/v1/tasks` are container-local; producers on the Compose network call `http://queue-gateway:8080/v1/tasks`. |
 | `queue-worker` | none | No inbound network required. |
 | `asynqmon` | none | Only `expose: 8080` on the Compose network; reachable exclusively through the proxy. |
 | `asynqmon-proxy` | `${DMS_QUEUE_MONITOR_BIND:-127.0.0.1:8091}` | Sole dashboard entry point. Defaults to loopback; set a private/VPN address to allow internal access. Basic Auth is required on every path. |
@@ -227,6 +265,17 @@ redis:
   db: 5                    # standalone Redis supports 0-15
 gateway:
   listen_addr: 127.0.0.1:8080  # container-local listener
+  max_payload_bytes: 1048576   # request body limit; 413 above it
+  rate_limit:
+    rps: 100                   # per-producer token refill rate
+    burst: 100                 # per-producer bucket size (defaults to rps)
+  idempotency:
+    ttl: 5m                    # duplicate-delivery window
+  auth:
+    producers:
+      - id: php-dms-server
+        key_sha256: <64-hex sha256 of the API key>
+        active: true
 worker:
   concurrency: 10
   shutdown_timeout: 30s
@@ -290,7 +339,9 @@ can stay on the host and is never versioned.
 
 ## Scope
 
-This starter includes the worker, the health-only gateway, the `enqueue-ping`
-CLI command and the Basic Auth protected Asynqmon dashboard. Delivery API
-authentication/rate limiting, business task handlers, durable idempotency,
-metrics and automated deployment are future stages.
+This starter includes the worker, the gateway (`/healthz`, `/readyz` and the
+authenticated delivery API `/v1/tasks` with payload validation, per-producer
+rate limiting and delivery idempotency), the `enqueue-ping` CLI command and the
+Basic Auth protected Asynqmon dashboard. Business task handlers,
+execution-level idempotency for new handlers, metrics and automated deployment
+are future stages.

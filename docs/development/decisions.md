@@ -51,3 +51,79 @@
 - 摘要：`scripts/verify-baseline`（故事 1.9）验证 `/readyz` 断路 503 时，不停止真实/共享 Redis，而是启动一个挂载「不可达 Redis 地址（127.0.0.1:63979）」临时配置的一次性 gateway 容器；Redis DB 隔离检查对共享实例只读 SCAN，不写、不停、不清空。
 - 理由：epic Done when 要求断路验收，但共享 Redis 可能同时承载其他业务；任何停写操作都有不可接受的风险，一次性容器可达到同等证据强度。
 - 附带发现：Asynqmon 0.7.2 的按状态任务端点为 `/api/queues/{q}/completed_tasks`（`tasks?state=` 落到 SPA 页面）；asynq 默认 Retention=0 不保留已完成任务，completed 列表恒为空，故用队列日累计计数 `succeeded≥1` 作为任务处理可见性的机器证据。
+
+## 2026-11-09
+
+### D-009：epic-gateway-delivery 采用「端口 + 用例 + Gin handler」分层
+
+- 摘要：故事 2.1 tracer 确立了 Gateway 投递的分层结构 —— `internal/application/port/task_publisher.go` 定义 `TaskPublisher` 端口（`EnqueueTask`），`internal/application/usecase/enqueue_task.go` 编排用例（查注册表、补 correlation_id、调用端口），`internal/adapter/outbound/asynq` 实现端口，`internal/adapter/inbound/http` 的 Gin handler 把 HTTP 请求翻译为用例输入。
+- 理由：符合六边形架构（Domain/Application 不感知 Gin/Asynq）；2.2–2.5（校验、认证失败、限流、幂等）均在同一用例与 handler 上扩展，无需重构。
+- 认证：`configs/config.yaml` 的 `gateway.auth.producers[]`（id/key_sha256/active）为唯一认证来源，启动校验唯一性与格式；中间件用 SHA-256 + `crypto/subtle.ConstantTimeCompare` 比对，Key 明文不入日志；401/403 基础语义随 2.1 落地，完整矩阵与日志脱敏由 2.3 补齐。
+- Gin 接管 gateway 全部路由，`/healthz` `/readyz` 从 stdlib `http.ServeMux` 迁移，不保留双路由。
+
+### D-010：认证失败语义与 Key 安全边界
+
+- 摘要：故事 2.3 确定 —— 401 统一使用 `AUTH_FAILED`，403 使用 `PRODUCER_MISMATCH`，响应体复用 `{code,message,request_id}`；认证中间件遍历全部 producer（含 inactive）做常量时间比较后，未知 Key 与已吊销 Key 统一返回 401，避免响应差异泄露 Key 状态；`key_sha256` 在启动时要求格式合法且唯一，重复哈希直接拒绝启动。
+- 理由：日志脱敏与吊销语义是跨服务可依赖的安全契约；统一 401 可防止攻击者探测某 Key 是否存在或是否被吊销；重复哈希会使 Key→producer 绑定不确定，必须在启动阶段暴露配置错误。
+- 日志边界：认证失败只记录 `reason`、`remote_addr` 与调用方声明的 `producer_id`，任何级别都不得记录 Key 明文、哈希或完整 Authorization 头。
+
+### D-011：投递限流采用进程内 per-producer 令牌桶
+
+- 摘要：故事 2.4 采用 `golang.org/x/time/rate` 为每个 active producer 建立独立令牌桶，配额由 `gateway.rate_limit.rps`/`burst` 配置（默认 rps=100、burst=rps）；超限返回 429 `RATE_LIMITED` 并带 `Retry-After`。
+- 理由：实现简单、无额外基础设施依赖，且能满足单实例下的 producer 隔离；使用 `Reserve()` 的等待时长生成准确的 `Retry-After`，拒绝时取消预留避免占用后续令牌。
+- 已知局限：多副本部署时每个副本各自限流，总配额随副本数放大；epic AD-6 已接受该 v1 局限，不引入 Redis 分布式限流。若后续需要全局配额，必须先提出 ADR。
+
+### D-012：投递幂等采用「先查 + 先入队后 SETNX」与 producer/task_type 作用域
+
+- 摘要：故事 2.5 新增 `IdempotencyStore` 端口与 go-redis 适配器；Redis key 为 `dmsq:idem:{producer_id}:{task_type}:{key}`，TTL 由 `gateway.idempotency.ttl` 配置（默认 5m）。编排严格遵循 AD-7：先 `Get` 缓存，命中直接返回首次结果且不重复入队；未命中先 `EnqueueTask`，成功后再用 `SET NX` 写入映射。
+- 理由：先入队确保幂等记录只对应真实存在的任务；SETNX 提供原子占位；写失败方（并发竞争输家）转而读取胜者结果，保证同一幂等键最终返回同一 `task_id`。Enqueue 或存储失败一律返回 503 `REDIS_UNAVAILABLE` 且不写记录，使失败重试仍可正常投递。
+- 作用域：按 producer + task_type 拼接进 key，避免跨 producer 或跨任务类型使用相同幂等键时错误命中。
+- 明确不做：不使用 Asynq `Unique` 机制替代业务幂等（Asynq 的 Unique 作用域与 TTL 语义无法表达「返回首次响应体」）；也不在幂等记录中保存请求 Payload 或敏感信息。
+- 资源边界：Redis 客户端由 Composition Root 创建一次，`/readyz` 探测与幂等存储共享，适配器不再自行建连。
+
+### D-013：Gateway 集成测试复用基线 Testcontainers 模式并用机器证据断言幂等
+
+- 摘要：故事 2.6 在 `internal/adapter/inbound/http` 新增 `//go:build integration` 测试，`TestMain` 默认由 Testcontainers 启动一次性 `redis:7-alpine`，设置 `DMS_QUEUE_TEST_REDIS_ADDR` 时复用外部一次性 Redis；默认 `go test ./...` 不启动容器。
+- 装配方式：按 Composition Root 真实装配（共享 go-redis 客户端、Asynq 发布端口、幂等存储、`EnqueueTask` 用例与 Gin 路由），并启动真实 Worker 验证任务执行；不修改生产代码。
+- 幂等证据：重复投递用例不启动 Worker，通过 Asynq Inspector 的队列 pending 增量证明「只入队一条」；TTL 用例把窗口设为 1s，轮询 `dmsq:idem:{producer}:{task_type}:{key}` 消失后再投递，避免固定 sleep 造成脆弱测试。
+- 503 证据：发布路径指向本机关闭端口并设置 1s 超时，pinger 固定成功以隔离故障来源，确保验证的是 Enqueue 失败映射而非就绪探测。
+- 代价：`go test -tags integration ./...` 下每个含 `TestMain` 的包各启动一个 Redis 容器（http 与 worker）；CI 通过外部地址模式只使用 GitLab 服务容器一个实例，因此该代价仅存在于本地全量运行。
+
+### D-014：跨服务契约以实现与测试为唯一事实来源，版本化到 docs/api-contract.md
+
+- 摘要：故事 2.7 新增 `docs/api-contract.md`（v1），覆盖请求头、请求体、成功响应、错误码表、限流、幂等、`system:ping` 任务契约、健康端点、配置摘要、兼容规则，并附「状态码 ↔ 具名测试」映射表。
+- 事实来源：文档只记录已实现且已有测试断言的行为；请求字段为 `data`，成功响应字段为 `task_id/queue/task_type/producer_id`，不记录 PRD 早期草案中的 `payload` 与 `enqueued_at`。`Content-Type` 未被强制校验，因此不能写成必填。
+- 稳定项：路径、请求头名称、字段名、错误码、`dmsq:idem:` 前缀、`X-Request-ID`、`Retry-After`。破坏性变更必须升版并提供迁移期；新增任务类型必须登记并补齐成功/失败/重试/幂等/参数校验测试。
+- 载体：`_bmad-output/` 被 gitignore，仅作规划材料；跨服务契约以 `docs/api-contract.md` 与仓库测试为准，防止规划文档漂移成为「唯一真相」。
+- 示例配置：`configs/config.example.yaml` 由 `TestLoadExampleConfig` 实际加载，确保 auth/rate_limit/idempotency/max_payload 配置段始终可解析。
+
+### D-015：Gateway 验收使用容器内 nc 原始 HTTP 探针与一次性 gateway 副本
+
+- 摘要：故事 2.9 新增 `scripts/verify-gateway`。预发 gateway 只监听容器内 `127.0.0.1:8080`、不发布宿主机端口，且 busybox `wget -S` 在 4xx/5xx 时既不写响应体也不打印完整响应头；因此探针在目标容器内用 `nc` 发送原始 HTTP/1.1，自行解析状态行、头与响应体，从而可以断言错误码、`request_id` 与 `Retry-After`。
+- FIFO 保活：busybox `nc` 在 stdin EOF 时会关闭套接字写方向，Go 1.20+ 服务端检测到客户端断开后取消请求 context（实测表现为幂等路径间歇性 503，`context canceled`）。脚本改为用 FIFO 写入请求并保持写端打开，轮询到响应体以 `}` 结尾后关闭写端。生产语义不变：客户端主动断开导致请求 context 取消是预期行为。
+- 一次性副本：短 TTL 与 Redis 断路 503 不停共享 Redis、也不等待真实 5m 窗口，而是复制真实配置分别只改 `idempotency.ttl: 2s` 与 `redis.addr: 127.0.0.1:63979`，启动一次性 gateway 容器验收后删除；配置文件 `chmod 644` 以适配容器内非 root 用户。
+- 安全边界：API Key 只经 `DMS_QUEUE_GATEWAY_API_KEY` 传入且不打印；共享 Redis 只读（PING/EXISTS/TTL/LLEN）；429 用未注册任务类型消耗令牌但不入队；不执行 `docker compose down`。
+- hitl：自动化证据完成后仍需在预发环境人工执行并确认日志无 API Key，验收未通过前不标记故事完成。
+
+### D-016：Worker 执行语义（PermanentError + Handler 接口化 + SkipRetry 翻译 + timeout 安全网 + retry 耗尽 WARN）
+
+- 摘要：epic-worker-execution 故事 3.1–3.3 确定完整 Worker 执行语义 —
+  **3.1 PermanentError 分类**：Domain 层建立 `PermanentError` struct（纯 `errors` 标准库），Registry.Definition 增加 `Handler TaskHandler` func（`func(ctx context.Context, env Envelope) error`）。Worker 适配器按 Handle 内错误分类：信封 decode/validate 失败、未注册 task_type、Handler 为 nil、Handler 返回 PermanentError → 翻译为 `asynq.SkipRetry`（直达 dead、不重试）；Handler 返回普通 error → Asynq 默认指数退避。ServeMux 用 middleware 接管未匹配类型，让其也走 Lookup → PermanentError → SkipRetry 路径。
+  **3.2 context.WithTimeout 安全网**：Gateway 出站已在 EnqueueTask 时带 `asynq.Timeout(definition.Timeout)`（Asynq Server 层面自动生效）；Worker handle 内在分发 Handler 前再加一层 `context.WithTimeout(ctx, definition.Timeout)` 安全网，值与 Gateway 侧完全相同。Handler 总能拿到带 deadline 的 ctx（即使 Asynq Server 层面的 timeout 因任何原因不生效）。Handler 返回 `context.DeadlineExceeded` 时，Worker 日志加 `deadline_exceeded: true` 字段；DeadlineExceeded 归类为可恢复错误（下游慢不是永久不可用），走 Asynq 重试路径。
+  **3.3 retry 耗尽 WARN 日志**：Worker handle 内读取 `asynq.GetRetryCount(ctx)` 对比 `definition.MaxRetry`，当 `retry_count >= max_retry - 1`（最后一次重试前或之后）时输出 WARN（字段：task_id、task_type、queue、retry_count、max_retry、producer_id、elapsed_ms）。WARN 只在可恢复错误路径输出；PermanentError/SkipRetry 路径直达 dead 不重试，不输出 WARN。Worker 不干预 Asynq 耗尽后进 dead 的逻辑（完全由 Asynq 负责）。
+- 理由：AD-3 要求 Permanent 错误不重试、超过 max_retry 进 dead 并记录 WARN；Adapter 层翻译 Asynq 特定语义（SkipRetry）是合理边界（Domain 不知道 Asynq）；Handler 接口化避免每加新任务类型都改 Worker switch case，符合 AD-2 "注册表驱动"；context.WithTimeout 安全网让 context 取消行为独立于 Asynq 版本，Handler 总能拿到带 deadline 的 ctx。
+- 已知局限：当前 Worker 的 retry 依赖 Gateway 正确设置 MaxRetry（请求显式 > 注册表默认 > 全局 5）；若有人绕过 Gateway 直接 Enqueue，默认用 Registry MaxRetry（5）；Handler=nil 也分类为 PermanentError → SkipRetry，若未来动态注册表/插件化需重新考虑；Registry.RegisterType 是公开方法，生产代码不应调用。
+
+## 2026-11-10
+
+### D-017：出站任务（email:send / http:post）的配置、SSRF 与错误分类
+
+- 摘要：epic-first-task-types 故事 4.1–4.3 建立两条出站任务类型的完整语义。
+  **配置**：`config.email`（`host`/`port` 默认 587/`username`/`password`/`from_addr`/`template_dir`/`idempotency_ttl` 默认 24h/`ssl` 默认 false）与 `config.http_outbound`（`timeout` 默认 30s/`allowed_schemes` 默认 `http,https`/`ssrf_blacklist` 为空时代码固化默认/`idempotency_ttl` 默认 24h）。SMTP 密码只经 `configs/config.yaml` 或部署 Secret 注入，示例文件只留占位。
+  **SMTP 加密方式**：`email.ssl: true` 使用隐式 TLS（SMTPS，典型端口 465），由 `tls.Dialer` 在建立连接时完成握手，之后不再执行 STARTTLS；`email.ssl: false` 建立明文连接，仅当服务器声明 `STARTTLS` 扩展时升级（典型端口 587）。两种模式均要求 `MinVersion: TLS 1.2` 且 `ServerName` 取 `email.host` 以完成证书主机名校验。不提供「明文且不升级」的降级开关，避免凭据裸传。
+  **SSRF 防护**：Domain 层 `task.SSRFCheck(rawURL, schemes, blacklist)` 依次执行 scheme 白名单 → `localhost` 别名显式拒绝 → DNS 解析全部 IP → 默认黑名单 `127/8`、`10/8`、`172.16/12`、`192.168/16`、`169.254/16`、`0.0.0.0/8`、`::1/128`、`fc00::/7`、`fe80::/10`、`::/128` 逐一 `net.IPNet.Contains`。命中黑名单或非法 scheme 返回 `PermanentError`（SkipRetry 直达 dead）；DNS 解析失败返回普通 error（Handler 转可恢复，指数退避）。
+  **错误分类**：`email:send` — SMTP dial timeout / DNS 失败 / 对端拒信 → 可恢复；SMTP auth fail → `PermanentError`（凭据错重试无法自愈，当前实现已按 PermanentError 处理，若运维反馈个别服务器存在瞬时认证抖动再改为可恢复）；模板不存在/渲染失败 → `PermanentError`。`http:post` — 对端 5xx / 408 / 429 → 可恢复；对端 4xx（408/429 除外）→ `PermanentError`；SSRF 命中 → `PermanentError`。408/429 例外的理由：二者是标准重试信号（请求超时、限流），与其它 4xx「请求本身错误」语义不同。
+  **Handler 执行顺序**：decode → payload 校验 → SSRF（仅 http:post）→ 业务幂等 `Mark` → 出站调用 → 状态码/错误分类。校验先于幂等，避免无效 payload 占用幂等键。
+  **两套幂等隔离**：Gateway 投递幂等 key 为 `dmsq:idem:{producer}:{task_type}:{key}`（保存首次 `TaskResult`，TTL `gateway.idempotency.ttl` 默认 5m）；业务执行幂等 key 为 `dmsq:biz:{business_id}`（仅布尔标记，TTL 由出站配置默认 24h）。前缀不同、语义不同，互不替代。
+- 理由：出站目标由调用方决定，SSRF 属于安全业务规则而非传输细节，放在 Domain 便于复用与单测；错误分类遵循 AD-3「永久错误不重试」；校验先于幂等保证 dead 任务不污染幂等记录。
+- 已知局限：SSRF 校验后到实际连接之间仍存在 DNS rebinding 时间窗（DNS 二次解析可能返回不同 IP），v1 未实现「解析即固定 IP 连接」；如安全等级提高需单独设计受控 Transport。`net.LookupIP` 使用默认 resolver 与默认 context，无法按单次请求设置解析超时。

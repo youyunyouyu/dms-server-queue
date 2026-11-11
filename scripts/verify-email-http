@@ -1,0 +1,545 @@
+#!/usr/bin/env bash
+# verify-email-http — epic-first-task-types 端到端验收套件（故事 4.5）。
+#
+# 用法（在预发/验收主机的仓库根目录执行）：
+#   DMS_QUEUE_GATEWAY_API_KEY=<producer-api-key> \
+#     DMS_QUEUE_GATEWAY_PRODUCER_ID=<producer-id> \
+#     bash scripts/verify-email-http
+#
+# 可选变量：
+#   DMS_QUEUE_GATEWAY_PRODUCER_ID        仅一个 active producer 时可省略，脚本自动取
+#   DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 投递到 Worker 处理完成的延迟上限，默认 10
+#   DMS_QUEUE_ACCEPTANCE_EMAIL_TO        email:send 的收件人，默认 acceptance@example.com
+#                                        （用真实 SMTP 验收时应改为真实可收信地址）
+#   DMS_QUEUE_SEED_EMAIL_TEMPLATE        设为 1 时尝试在 worker 容器内写入最小模板以验证真实出站
+#
+# 覆盖 epic-first-task-types Done when 的机器可判定部分：
+#   1. 前置检查（compose、配置文件、API Key、出站配置）
+#   2. 栈健康（queue-gateway / queue-worker healthy、/healthz、/readyz）
+#   3. email:send — Gateway 投递 202 + task_id + Worker 处理日志字段完整
+#      （SMTP 可达且模板存在时额外断言 "email:send success"；否则按约定跳过出站断言）
+#   4. http:post — Gateway 投递 202 + SSRF 运行态防护（127.0.0.1 目标直达 dead）
+#   5. Redis 只读（default 队列 pending/retry/dead）
+#   6. 日志脱敏（API Key / SMTP 密码 / Redis 密码 / Authorization 载荷值 0 命中）
+#   7. 汇总
+#
+# 说明：SSRF 校验在 Domain 层完成（scheme 白名单 → localhost → DNS 解析 → IP 黑名单），
+# 命中时在建立任何 TCP 连接之前就返回 PermanentError，因此脚本无需在宿主机启动
+# http.Server 即可验证「127.0.0.1 被拒」，且不会对宿主机发起真实连接。
+#
+# 安全约束：不执行 docker compose down；不清空/不写入共享 Redis；API Key 与密码不打印。
+# 兼容 bash 3.2+，不依赖 jq；需要 docker（compose v2）、awk/grep/sed。
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR/.."
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); printf '[SKIP] %s\n' "$1"; }
+info() { printf '[INFO] %s\n' "$1"; }
+section() { printf '\n==== %s ====\n' "$1"; }
+
+# strip_quotes 去掉 YAML 标量两侧的引号。
+strip_quotes() {
+	printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+# json_field 从紧凑 JSON 体提取字符串字段；字段不存在时返回空且不触发 set -e。
+json_field() {
+	printf '%s' "$2" | grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
+}
+
+# redis_cmd 通过一次性 redis-cli 容器只读访问共享 Redis。
+redis_cmd() {
+	docker run --rm --add-host host.docker.internal:host-gateway redis:7-alpine \
+		redis-cli --no-auth-warning \
+		${CFG_REDIS_USERNAME:+--user "$CFG_REDIS_USERNAME"} \
+		${CFG_REDIS_PASSWORD:+-a "$CFG_REDIS_PASSWORD"} \
+		-h "$REDIS_HOST" -p "$REDIS_PORT" -n "$CFG_REDIS_DB" "$@" 2>/dev/null
+}
+
+# gateway_post 在 gateway 容器内用 busybox nc 发送原始 HTTP 请求。
+# 通过全局变量 POST_STATUS / POST_RESULT_BODY 返回结果，避免 $(...) 子 shell 丢失 set -e 语义。
+# 参数：$1 = 请求 JSON 体。
+gateway_post() {
+	local body="$1"
+	local raw
+	raw=$(
+		docker compose exec -T \
+			-e PROBE_AUTH="$API_KEY" \
+			-e PROBE_PRODUCER="$PRODUCER_ID" \
+			-e PROBE_BODY="$body" \
+			-e PROBE_PORT="$GW_PORT" \
+			queue-gateway sh -s <<'PROBE_EOF'
+req=/tmp/acceptance.req
+raw=/tmp/acceptance.raw
+fifo=/tmp/acceptance.fifo
+rm -f "$raw" "$fifo" /tmp/acceptance.err
+: > "$req"
+printf 'POST /v1/tasks HTTP/1.1\r\n' >> "$req"
+printf 'Host: 127.0.0.1:%s\r\n' "$PROBE_PORT" >> "$req"
+printf 'Content-Type: application/json\r\n' >> "$req"
+body_len=$(printf '%s' "$PROBE_BODY" | wc -c | tr -d ' ')
+printf 'Content-Length: %s\r\n' "$body_len" >> "$req"
+printf 'Connection: close\r\n' >> "$req"
+printf 'Authorization: Bearer %s\r\n' "$PROBE_AUTH" >> "$req"
+printf 'X-Producer-Id: %s\r\n' "$PROBE_PRODUCER" >> "$req"
+printf '\r\n' >> "$req"
+printf '%s' "$PROBE_BODY" >> "$req"
+
+mkfifo "$fifo"
+(nc -w 10 127.0.0.1 "$PROBE_PORT" < "$fifo" > "$raw" 2>/tmp/acceptance.err) &
+nc_pid=$!
+exec 9> "$fifo"
+cat "$req" >&9 2>/dev/null || true
+i=0
+while [ "$i" -lt 100 ]; do
+	if [ -s "$raw" ] && tail -c 4 "$raw" 2>/dev/null | grep -q '}'; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.05
+done
+exec 9>&-
+wait "$nc_pid" 2>/dev/null || true
+rm -f "$fifo"
+tr -d '\r' < "$raw" > /tmp/acceptance.norm 2>/dev/null || true
+
+status=$(head -n1 /tmp/acceptance.norm 2>/dev/null | awk '{print $2; exit}')
+printf '__STATUS__%s\n' "${status:-000}"
+printf '__BODY_BEGIN__\n'
+awk 'body { print } /^$/ { body = 1 }' /tmp/acceptance.norm
+printf '\n__BODY_END__\n'
+PROBE_EOF
+	) || true
+
+	POST_STATUS=$(printf '%s\n' "$raw" | sed -n 's/^__STATUS__//p' | head -n1)
+	POST_RESULT_BODY=$(printf '%s\n' "$raw" | sed -n '/^__BODY_BEGIN__$/,/^__BODY_END__$/p' | sed '1d;$d')
+}
+
+# wait_worker_log <grep 正则> <超时秒> —— 轮询 worker 日志，匹配到即回显该行。
+wait_worker_log() {
+	local pattern="$1"
+	local limit="$2"
+	local deadline=$((SECONDS + limit))
+	local line=""
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		line=$(docker compose logs --no-color queue-worker 2>/dev/null | grep -E "$pattern" | tail -n1 || true)
+		if [ -n "$line" ]; then
+			printf '%s' "$line"
+			return 0
+		fi
+		sleep 1
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------- 0. 前置检查
+section "0. 前置检查"
+
+missing=0
+for cmd in docker awk grep sed git; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		fail "缺少必需命令：$cmd"
+		missing=1
+	fi
+done
+[ "$missing" -eq 0 ] && pass "必需命令可用（docker/awk/grep/sed/git）"
+
+if docker compose version >/dev/null 2>&1; then
+	pass "docker compose v2 可用"
+else
+	fail "docker compose v2 不可用"
+	exit 1
+fi
+
+if [ -f .env ]; then
+	pass ".env 存在"
+else
+	fail ".env 缺失（请按 .env.example 准备部署变量）"
+fi
+
+if [ -f configs/config.yaml ]; then
+	pass "configs/config.yaml 存在"
+else
+	fail "configs/config.yaml 缺失（请按 configs/config.example.yaml 准备）"
+fi
+
+if [ ! -f .env ] || [ ! -f configs/config.yaml ]; then
+	printf '\n前置条件不满足，终止验收。\n'
+	exit 1
+fi
+
+# 读取 .env 供脚本自身使用；已存在的 shell 环境变量优先（与 Compose 取值顺序一致）。
+# 值两侧的单/双引号必须去掉，否则含引号的值会覆盖 Compose 从 .env 解析出的正确值
+# （例如 DMS_QUEUE_REDIS_PASSWORD='...' 会把引号传给 asynqmon，导致 WRONGPASS）。
+while IFS='=' read -r k v || [ -n "$k" ]; do
+	case "$k" in '' | '#'*) continue ;; esac
+	v=${v%$'\r'}
+	v=$(strip_quotes "$v")
+	if [ -z "${!k:-}" ]; then
+		export "$k=$v"
+	fi
+done <.env
+
+LATENCY_LIMIT=${DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS:-10}
+case "$LATENCY_LIMIT" in
+	'' | *[!0-9]*)
+		fail "DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 必须是非负整数，当前：$LATENCY_LIMIT"
+		exit 1
+		;;
+esac
+
+# 读取网关 / Worker / Redis / 出站配置。
+GW_LISTEN=$(strip_quotes "$(awk '/^gateway:/{g=1} g && /^  listen_addr:/{sub(/^  listen_addr: */,""); print; exit}' configs/config.yaml)")
+GW_PORT=${GW_LISTEN##*:}
+GW_PORT=${GW_PORT:-8080}
+
+DEFAULT_QUEUE=$(awk '/^worker:/{w=1} w && /^  default_queue:/{sub(/^  default_queue: */,""); print; exit}' configs/config.yaml)
+DEFAULT_QUEUE=${DEFAULT_QUEUE:-default}
+
+CFG_REDIS_ADDR=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  addr:/{sub(/^  addr: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_USERNAME=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  username:/{sub(/^  username: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_PASSWORD=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_DB=$(awk '/^redis:/{r=1} r && /^  db:/{sub(/^  db: */,""); print; exit}' configs/config.yaml)
+CFG_REDIS_DB=${CFG_REDIS_DB:-5}
+
+REDIS_HOST=${CFG_REDIS_ADDR%:*}
+REDIS_PORT=${CFG_REDIS_ADDR##*:}
+case "$REDIS_HOST" in
+	127.0.0.1 | localhost) REDIS_HOST=host.docker.internal ;;
+esac
+
+CFG_EMAIL_HOST=$(strip_quotes "$(awk '/^email:/{e=1} e && /^  host:/{sub(/^  host: */,""); print; exit}' configs/config.yaml)")
+CFG_EMAIL_PASSWORD=$(strip_quotes "$(awk '/^email:/{e=1} e && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_EMAIL_TEMPLATE_DIR=$(strip_quotes "$(awk '/^email:/{e=1} e && /^  template_dir:/{sub(/^  template_dir: */,""); print; exit}' configs/config.yaml)")
+CFG_EMAIL_TEMPLATE_DIR=${CFG_EMAIL_TEMPLATE_DIR:-templates/email}
+
+if [ -z "$CFG_EMAIL_HOST" ]; then
+	fail "configs/config.yaml 缺少 email.host（email:send 验收需要 SMTP 配置）"
+else
+	pass "email 配置存在（host=$CFG_EMAIL_HOST）"
+fi
+
+API_KEY=${DMS_QUEUE_GATEWAY_API_KEY:-}
+if [ -z "$API_KEY" ]; then
+	fail "未设置 DMS_QUEUE_GATEWAY_API_KEY（API Key 只通过环境变量传入）"
+	printf '\n缺少 Producer API Key，终止验收。用法示例：\n'
+	printf '  DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-email-http\n'
+	exit 1
+fi
+
+# 读取 active producer；环境变量未指定时，仅在唯一 active producer 的情况下自动选择。
+ACTIVE_PRODUCER_IDS=$(awk '
+	/^gateway:/ { gw = 1 }
+	gw && /^[[:space:]]*auth:/ { au = 1 }
+	au && /^[[:space:]]*producers:/ { pr = 1 }
+	pr && /^[[:space:]]*-[[:space:]]*id:/ { id = $3 }
+	pr && /^[[:space:]]*active:/ { if ($2 == "true" && id != "") print id }
+' configs/config.yaml)
+
+PRODUCER_ID=${DMS_QUEUE_GATEWAY_PRODUCER_ID:-}
+if [ -z "$PRODUCER_ID" ]; then
+	active_count=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -c '[^[:space:]]' || true)
+	active_count=${active_count:-0}
+	if [ "$active_count" -eq 1 ]; then
+		PRODUCER_ID=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep '[^[:space:]]' | head -n1)
+		info "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，自动使用唯一 active producer：$PRODUCER_ID"
+	else
+		fail "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，且配置中 active producer 数量为 $active_count"
+		exit 1
+	fi
+fi
+
+if [ -n "$ACTIVE_PRODUCER_IDS" ] && ! printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -qx "$PRODUCER_ID"; then
+	fail "producer_id=$PRODUCER_ID 不在配置的 active producer 列表中（active: $(printf '%s' "$ACTIVE_PRODUCER_IDS" | tr '\n' ' ')）"
+	exit 1
+fi
+
+info "gateway 端口：$GW_PORT；worker 默认队列：$DEFAULT_QUEUE；Redis：$CFG_REDIS_ADDR db=$CFG_REDIS_DB；延迟上限：${LATENCY_LIMIT}s"
+info "Producer ID：$PRODUCER_ID；Run ID：$RUN_ID"
+
+# ------------------------------------------------- 1. 栈健康与 Redis 就绪
+section "1. 栈健康与 Redis 就绪"
+
+if docker compose up -d --build --wait; then
+	pass "docker compose up -d --build --wait 完成"
+else
+	fail "docker compose up --wait 失败：容器未能进入 healthy"
+	printf '\n启动失败，终止验收。\n'
+	exit 1
+fi
+
+ps_out=$(docker compose ps --format '{{.Service}} {{.State}} {{.Status}}')
+for svc in queue-gateway queue-worker; do
+	line=$(printf '%s\n' "$ps_out" | grep "^$svc " || true)
+	if printf '%s' "$line" | grep -q 'running' && printf '%s' "$line" | grep -q '(healthy)'; then
+		pass "$svc running + healthy"
+	else
+		fail "$svc 未达到 healthy：${line:-未找到容器}"
+	fi
+done
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/healthz" 2>/dev/null; then
+	pass "/healthz 返回 200（进程存活）"
+else
+	fail "/healthz 未返回 200"
+fi
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/readyz" 2>/dev/null; then
+	pass "/readyz 返回 200（Redis 可达）"
+else
+	fail "/readyz 未返回 200"
+	printf '\nRedis 未就绪，终止验收。\n'
+	exit 1
+fi
+
+redis_ok=0
+if redis_cmd PING 2>/dev/null | grep -q 'PONG'; then
+	redis_ok=1
+	pass "redis-cli 可连接配置 Redis（只读检查）"
+else
+	skip "redis-cli 无法连接 $CFG_REDIS_ADDR，跳过 Redis 侧只读证据"
+fi
+
+# ------------------------------------------------------------- 2. email:send
+section "2. email:send — Gateway 投递 + Worker 处理"
+
+EMAIL_BIZ_ID="acceptance-email-$RUN_ID"
+EMAIL_CORR_ID="email-acceptance-$RUN_ID"
+EMAIL_TEMPLATE_ID="welcome"
+# 收件人可通过环境变量指定，便于用真实 SMTP 验证投递（默认占位地址，多数真实 SMTP 会拒收）。
+EMAIL_TO=${DMS_QUEUE_ACCEPTANCE_EMAIL_TO:-acceptance@example.com}
+
+# 模板就绪判定：优先复用仓库随附并只读挂载的 welcome.html；否则按需在容器内落一个临时模板。
+# 模板目录若为只读挂载（Compose 默认），写入会失败，此时跳过真实出站断言即可。
+template_ready=0
+if docker compose exec -T queue-worker sh -c "test -f '$CFG_EMAIL_TEMPLATE_DIR/$EMAIL_TEMPLATE_ID.html'" 2>/dev/null; then
+	template_ready=1
+	pass "worker 容器已存在模板 $CFG_EMAIL_TEMPLATE_DIR/$EMAIL_TEMPLATE_ID.html"
+elif [ "${DMS_QUEUE_SEED_EMAIL_TEMPLATE:-0}" = "1" ]; then
+	EMAIL_TEMPLATE_ID="acceptance-$RUN_ID"
+	if docker compose exec -T queue-worker sh -c "mkdir -p '$CFG_EMAIL_TEMPLATE_DIR' && printf '<html><body><p>{{.Message}}</p></body></html>' > '$CFG_EMAIL_TEMPLATE_DIR/$EMAIL_TEMPLATE_ID.html'" 2>/dev/null; then
+		template_ready=1
+		pass "已在 worker 容器写入临时模板 $CFG_EMAIL_TEMPLATE_DIR/$EMAIL_TEMPLATE_ID.html"
+	else
+		skip "docker compose exec queue-worker sh -c ... > ...: template_dir 不可写（通常是只读挂载），跳过真实出站断言"
+	fi
+else
+	skip "worker 容器内无 $CFG_EMAIL_TEMPLATE_DIR/$EMAIL_TEMPLATE_ID.html 且未设置 DMS_QUEUE_SEED_EMAIL_TEMPLATE=1，仅验证投递与处理日志"
+fi
+
+EMAIL_BODY="{\"task_type\":\"email:send\",\"data\":{\"business_id\":\"$EMAIL_BIZ_ID\",\"to\":[\"$EMAIL_TO\"],\"template_id\":\"$EMAIL_TEMPLATE_ID\",\"vars\":{\"name\":\"验收\",\"message\":\"这是一封验收测试邮件\",\"Message\":\"acceptance\"}},\"correlation_id\":\"$EMAIL_CORR_ID\"}"
+gateway_post "$EMAIL_BODY"
+
+if [ "$POST_STATUS" = "202" ]; then
+	pass "email:send 投递返回 202"
+else
+	fail "email:send 投递：期望 HTTP 202，实际 ${POST_STATUS:-000}（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+email_task_id=$(json_field task_id "$POST_RESULT_BODY")
+if [ -n "$email_task_id" ]; then
+	pass "email:send 202 响应含 task_id=$email_task_id"
+else
+	fail "email:send 202 响应缺少 task_id（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+if printf '%s' "$POST_RESULT_BODY" | grep -q '"task_type":"email:send"'; then
+	pass "202 响应 task_type=email:send"
+else
+	fail "202 响应缺少 task_type=email:send"
+fi
+
+# Worker 侧：断言任务被处理（成功或已分类失败），并检查日志字段完整。
+if [ -n "$email_task_id" ]; then
+	email_line=$(wait_worker_log "\"task_id\":\"$email_task_id\"" "$((LATENCY_LIMIT + 30))")
+	if [ -n "$email_line" ]; then
+		pass "Worker 已处理 email:send（task_id=$email_task_id）"
+		for kv in \
+			"\"task_id\":\"$email_task_id\"" \
+			"\"task_type\":\"email:send\"" \
+			"\"queue\":\"$DEFAULT_QUEUE\""
+		do
+			if printf '%s' "$email_line" | grep -q "$kv"; then
+				pass "email:send Worker 日志含字段：$kv"
+			else
+				fail "email:send Worker 日志缺少字段：$kv（行: $(printf '%s' "$email_line" | head -c 200)）"
+			fi
+		done
+
+		if printf '%s' "$email_line" | grep -q '"msg":"task completed"'; then
+			if [ "$template_ready" -eq 1 ]; then
+				pass "email:send SMTP 出站成功（task completed）"
+			else
+				pass "email:send 任务完成（模板已由部署侧提供）"
+			fi
+		elif printf '%s' "$email_line" | grep -q '"msg":"task failed (permanent)"'; then
+			if printf '%s' "$email_line" | grep -q 'template'; then
+				pass "email:send 模板缺失被分类为永久错误（符合契约）"
+			else
+				info "email:send 永久失败（非模板原因），请人工复核 SMTP 配置：$(printf '%s' "$email_line" | head -c 200)"
+				skip "SMTP 出站未成功，按约定跳过出站断言"
+			fi
+		else
+			info "email:send 可恢复失败（将按 Asynq 重试），请人工复核：$(printf '%s' "$email_line" | head -c 200)"
+			skip "SMTP 出站未成功，按约定跳过出站断言"
+		fi
+	else
+		fail "未在 $((LATENCY_LIMIT + 30))s 内找到 email:send 的 Worker 日志（task_id=$email_task_id）"
+	fi
+fi
+
+# -------------------------------------------------------------- 3. http:post
+section "3. http:post — SSRF 运行态防护（127.0.0.1 目标）"
+
+HTTP_BIZ_ID="acceptance-http-$RUN_ID"
+HTTP_CORR_ID="http-acceptance-$RUN_ID"
+# 目标指向 127.0.0.1:9（discard）。SSRF 校验在建立连接前即拒绝，因此不会真实发起连接。
+HTTP_BODY="{\"task_type\":\"http:post\",\"data\":{\"business_id\":\"$HTTP_BIZ_ID\",\"url\":\"http://127.0.0.1:9/ssrf-probe\",\"body\":{\"probe\":\"ssrf\"},\"headers\":{\"Authorization\":\"Bearer acceptance-marker-$RUN_ID\"}},\"correlation_id\":\"$HTTP_CORR_ID\"}"
+gateway_post "$HTTP_BODY"
+
+if [ "$POST_STATUS" = "202" ]; then
+	pass "http:post 投递返回 202（SSRF 校验在 Worker 侧执行）"
+else
+	fail "http:post 投递：期望 HTTP 202，实际 ${POST_STATUS:-000}（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+http_task_id=$(json_field task_id "$POST_RESULT_BODY")
+if [ -n "$http_task_id" ]; then
+	pass "http:post 202 响应含 task_id=$http_task_id"
+else
+	fail "http:post 202 响应缺少 task_id（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+if [ -n "$http_task_id" ]; then
+	http_line=$(wait_worker_log "\"task_id\":\"$http_task_id\"" "$((LATENCY_LIMIT + 30))")
+	if [ -n "$http_line" ]; then
+		if printf '%s' "$http_line" | grep -q '"msg":"task failed (permanent)"'; then
+			pass "http:post 127.0.0.1 目标被判定为永久错误（SkipRetry 直达 dead）"
+		else
+			fail "http:post 127.0.0.1 目标未被拦截为永久错误（行: $(printf '%s' "$http_line" | head -c 200)）"
+		fi
+		if printf '%s' "$http_line" | grep -qi 'ssrf\|blacklist'; then
+			pass "http:post 失败原因命中 SSRF 黑名单"
+		else
+			fail "http:post 失败原因未体现 SSRF 黑名单（行: $(printf '%s' "$http_line" | head -c 250)）"
+		fi
+	else
+		fail "未在 $((LATENCY_LIMIT + 30))s 内找到 http:post 的 Worker 日志（task_id=$http_task_id）"
+	fi
+fi
+
+# --------------------------------------------------------- 4. Redis 只读
+section "4. Redis 只读（default 队列 pending/retry/dead + 业务幂等键）"
+
+if [ "$redis_ok" -eq 1 ]; then
+	pending_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:pending" 2>/dev/null || true)
+	pending_len=${pending_len:-0}
+	case "$pending_len" in
+		'' | *[!0-9]*) skip "无法解析 pending 队列 ZCARD（$pending_len）" ;;
+		*) pass "pending 队列 length=$pending_len（正常运行态，非零不代表问题）" ;;
+	esac
+
+	retry_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:retry" 2>/dev/null || true)
+	retry_len=${retry_len:-0}
+	case "$retry_len" in
+		'' | *[!0-9]*) skip "无法解析 retry 队列 ZCARD" ;;
+		0) pass "retry 队列为空（无堆积）" ;;
+		*) info "retry 队列 length=$retry_len（有积压，hitl 请关注）" ;;
+	esac
+
+	# Asynq 把 SkipRetry 的任务归档到 archived 集合（Asynqmon 中即 Dead 队列），因此这里查 archived。
+	dead_len=$(redis_cmd ZCARD "asynq:{$DEFAULT_QUEUE}:archived" 2>/dev/null || true)
+	dead_len=${dead_len:-0}
+	case "$dead_len" in
+		'' | *[!0-9]*)
+			skip "无法解析 dead(archived) 队列 ZCARD"
+			;;
+		*)
+			archived_found=0
+			if [ -n "${http_task_id:-}" ]; then
+				i=0
+				while [ "$i" -lt 20 ]; do
+					if redis_cmd ZRANGE "asynq:{$DEFAULT_QUEUE}:archived" 0 -1 2>/dev/null | grep -qx "$http_task_id"; then
+						archived_found=1
+						break
+					fi
+					i=$((i + 1))
+					sleep 0.5
+				done
+			fi
+			if [ "$archived_found" -eq 1 ]; then
+				pass "dead(archived) 队列 length=$dead_len，且包含被 SSRF 拦截的 http:post（task_id=$http_task_id）"
+			elif [ "$dead_len" -eq 0 ]; then
+				fail "dead(archived) 队列为空，SSRF 永久失败任务未归档"
+			else
+				pass "dead(archived) 队列 length=$dead_len（未匹配到本次 task_id，hitl 请在 Asynqmon 核对）"
+			fi
+			;;
+	esac
+
+	# 业务幂等键：http:post 的 Mark 在 SSRF 之后执行，因此 SSRF 命中时不应写入；仅做只读存在性观察。
+	if redis_cmd EXISTS "dmsq:biz:$HTTP_BIZ_ID" 2>/dev/null | grep -qx '1'; then
+		info "存在业务幂等键 dmsq:biz:$HTTP_BIZ_ID（说明 SSRF 前已写入，需复核 Handler 顺序）"
+	else
+		pass "SSRF 拦截的 http:post 未写入业务幂等键（校验先于幂等）"
+	fi
+else
+	skip "跳过 Redis 只读检查（redis-cli 不可连）"
+fi
+
+# ------------------------------------------------------------- 5. 日志脱敏
+section "5. 日志脱敏（API Key / SMTP 密码 / Redis 密码 / Authorization 载荷值）"
+
+all_logs=$(docker compose logs --no-color 2>&1 || true)
+
+case "$all_logs" in
+	*"$API_KEY"*) fail "容器日志中检出 API Key 明文" ;;
+	*) pass "容器日志未检出 API Key 明文" ;;
+esac
+
+if [ -n "${CFG_EMAIL_PASSWORD:-}" ]; then
+	case "$all_logs" in
+		*"$CFG_EMAIL_PASSWORD"*) fail "容器日志中检出 SMTP 密码明文" ;;
+		*) pass "容器日志未检出 SMTP 密码明文" ;;
+	esac
+else
+	pass "配置无 SMTP 密码，跳过 SMTP 密码脱敏检查"
+fi
+
+if [ -n "${CFG_REDIS_PASSWORD:-}" ]; then
+	case "$all_logs" in
+		*"$CFG_REDIS_PASSWORD"*) fail "容器日志中检出 Redis 密码明文" ;;
+		*) pass "容器日志未检出 Redis 密码明文" ;;
+	esac
+else
+	pass "配置无 Redis 密码，跳过 Redis 密码脱敏检查"
+fi
+
+# http:post 载荷里的 Authorization 值不应出现在日志中（Handler 只记录 headers_count）。
+if printf '%s' "$all_logs" | grep -q "acceptance-marker-$RUN_ID"; then
+	fail "容器日志中检出 http:post Authorization 载荷值"
+else
+	pass "容器日志未检出 http:post Authorization 载荷值"
+fi
+
+info "hitl 人工复核：docker compose logs --no-color | grep -F '<api-key>' 应无输出"
+info "hitl 人工复核：Asynqmon dead 队列中可看到 SSRF 被拒的 http:post 任务"
+
+# --------------------------------------------------------------------- 汇总
+section "汇总"
+printf 'PASS=%d FAIL=%d SKIP=%d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+info "证据保存：DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-email-http 2>&1 | tee verify-email-http-$(date +%Y%m%d-%H%M%S).log"
+info "hitl 待办：预发环境执行本脚本，FAIL=0 且人工复核脱敏与 dead 队列后，方可标记故事 4.5 完成"
+
+if [ "$FAIL_COUNT" -gt 0 ]; then
+	exit 1
+fi

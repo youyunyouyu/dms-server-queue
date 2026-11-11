@@ -11,6 +11,7 @@ import (
 )
 
 // validYAML 是测试基线配置，各用例只替换需要验证的字段。
+// email 和 http_outbound 节是 Epic 4 新增的出站配置，parseEmailConfig 要求 host + from_addr 必填。
 const validYAML = `app:
   name: dms-server-queue
   environment: test
@@ -22,6 +23,12 @@ redis:
   db: 5
 gateway:
   listen_addr: 127.0.0.1:8080
+  max_payload_bytes: 1048576
+  auth:
+    producers:
+      - id: php-dms-server
+        key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4
+        active: true
 worker:
   concurrency: 10
   shutdown_timeout: 30s
@@ -30,6 +37,22 @@ queues:
   critical: 6
   default: 3
   low: 1
+email:
+  host: smtp.example.internal
+  port: 587
+  username: ""
+  password: ""
+  from_addr: noreply@example.internal
+  template_dir: templates/email
+  idempotency_ttl: 24h
+  ssl: false
+http_outbound:
+  timeout: 30s
+  allowed_schemes:
+    - http
+    - https
+  ssrf_blacklist: []
+  idempotency_ttl: 24h
 `
 
 // writeConfig 把 YAML 内容写入临时文件并返回路径。
@@ -75,13 +98,29 @@ func TestLoadFromFile(t *testing.T) {
 	if len(cfg.Queues) != 3 || cfg.Queues["critical"] != 6 {
 		t.Fatalf("Queues = %v, want critical=6 default=3 low=1", cfg.Queues)
 	}
+	if len(cfg.Gateway.Auth.Producers) != 1 {
+		t.Fatalf("Gateway.Auth.Producers len = %d, want 1", len(cfg.Gateway.Auth.Producers))
+	}
+	producer := cfg.Gateway.Auth.Producers[0]
+	if producer.ID != "php-dms-server" || !producer.Active {
+		t.Fatalf("producer = %+v, want id=php-dms-server active=true", producer)
+	}
+	if cfg.Gateway.MaxPayloadBytes != 1048576 {
+		t.Fatalf("Gateway.MaxPayloadBytes = %d, want 1048576", cfg.Gateway.MaxPayloadBytes)
+	}
+	if cfg.Gateway.RateLimit.RPS != 100 || cfg.Gateway.RateLimit.Burst != 100 {
+		t.Fatalf("Gateway.RateLimit = %+v, want rps=100 burst=100", cfg.Gateway.RateLimit)
+	}
+	if cfg.Gateway.Idempotency.TTL != 5*time.Minute {
+		t.Fatalf("Gateway.Idempotency.TTL = %v, want default 5m", cfg.Gateway.Idempotency.TTL)
+	}
 }
 
 func TestLoadAppliesDefaults(t *testing.T) {
 	content := strings.Replace(validYAML, "  log_level: info\n", "", 1)
 	content = strings.Replace(content, "  shutdown_timeout: 30s\n", "", 1)
 	content = strings.Replace(content, "  default_queue: default\n", "", 1)
-	content = strings.Replace(content, "gateway:\n  listen_addr: 127.0.0.1:8080\n", "", 1)
+	content = strings.Replace(content, "  listen_addr: 127.0.0.1:8080\n", "", 1)
 
 	cfg, err := Load(writeConfig(t, content))
 	if err != nil {
@@ -98,6 +137,102 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	if cfg.Gateway.ListenAddr != "127.0.0.1:8080" {
 		t.Fatalf("Gateway.ListenAddr = %q, want default 127.0.0.1:8080", cfg.Gateway.ListenAddr)
+	}
+	if cfg.Gateway.RateLimit.RPS != 100 || cfg.Gateway.RateLimit.Burst != 100 {
+		t.Fatalf("Gateway.RateLimit = %+v, want defaults rps=100 burst=100", cfg.Gateway.RateLimit)
+	}
+	if cfg.Gateway.Idempotency.TTL != 5*time.Minute {
+		t.Fatalf("Gateway.Idempotency.TTL = %v, want default 5m", cfg.Gateway.Idempotency.TTL)
+	}
+}
+
+// TestLoadRateLimit 覆盖自定义配额与 burst 缺省回落到 rps。
+func TestLoadRateLimit(t *testing.T) {
+	tests := []struct {
+		name      string
+		block     string
+		wantRPS   int
+		wantBurst int
+	}{
+		{name: "默认值", block: "", wantRPS: 100, wantBurst: 100},
+		{name: "自定义 rps 与 burst", block: "  rate_limit:\n    rps: 20\n    burst: 40\n", wantRPS: 20, wantBurst: 40},
+		{name: "仅配置 rps 时 burst 等于 rps", block: "  rate_limit:\n    rps: 20\n", wantRPS: 20, wantBurst: 20},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			content := strings.Replace(validYAML, "gateway:\n", "gateway:\n"+testCase.block, 1)
+			cfg, err := Load(writeConfig(t, content))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Gateway.RateLimit.RPS != testCase.wantRPS || cfg.Gateway.RateLimit.Burst != testCase.wantBurst {
+				t.Fatalf("Gateway.RateLimit = %+v, want rps=%d burst=%d", cfg.Gateway.RateLimit, testCase.wantRPS, testCase.wantBurst)
+			}
+		})
+	}
+}
+
+// TestLoadIdempotencyTTL 覆盖默认窗口与自定义窗口。
+func TestLoadIdempotencyTTL(t *testing.T) {
+	tests := []struct {
+		name    string
+		block   string
+		wantTTL time.Duration
+	}{
+		{name: "默认 5m", block: "", wantTTL: 5 * time.Minute},
+		{name: "自定义 2m", block: "  idempotency:\n    ttl: 2m\n", wantTTL: 2 * time.Minute},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			content := strings.Replace(validYAML, "gateway:\n", "gateway:\n"+testCase.block, 1)
+			cfg, err := Load(writeConfig(t, content))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Gateway.Idempotency.TTL != testCase.wantTTL {
+				t.Fatalf("Gateway.Idempotency.TTL = %v, want %v", cfg.Gateway.Idempotency.TTL, testCase.wantTTL)
+			}
+		})
+	}
+}
+
+// TestLoadRejectsInvalidIdempotencyTTL 确保非法窗口在启动阶段被拒绝。
+func TestLoadRejectsInvalidIdempotencyTTL(t *testing.T) {
+	blocks := []string{
+		"  idempotency:\n    ttl: not-a-duration\n",
+		"  idempotency:\n    ttl: -1m\n",
+	}
+
+	for _, block := range blocks {
+		content := strings.Replace(validYAML, "gateway:\n", "gateway:\n"+block, 1)
+		_, err := Load(writeConfig(t, content))
+		if err == nil {
+			t.Fatalf("Load() error = nil, want error for block %q", block)
+		}
+		if !strings.Contains(err.Error(), "gateway.idempotency.ttl") {
+			t.Fatalf("Load() error = %q, want it to mention gateway.idempotency.ttl", err)
+		}
+	}
+}
+
+// TestLoadRejectsNegativeRateLimit 确保负数配额在启动阶段被拒绝。
+func TestLoadRejectsNegativeRateLimit(t *testing.T) {
+	blocks := []string{
+		"  rate_limit:\n    rps: -1\n",
+		"  rate_limit:\n    burst: -1\n",
+	}
+
+	for _, block := range blocks {
+		content := strings.Replace(validYAML, "gateway:\n", "gateway:\n"+block, 1)
+		_, err := Load(writeConfig(t, content))
+		if err == nil {
+			t.Fatalf("Load() error = nil, want error for block %q", block)
+		}
+		if !strings.Contains(err.Error(), "gateway.rate_limit") {
+			t.Fatalf("Load() error = %q, want it to mention gateway.rate_limit", err)
+		}
 	}
 }
 
@@ -144,6 +279,10 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "listen addr without port", old: "listen_addr: 127.0.0.1:8080", new: `listen_addr: "8080"`, wantKey: "gateway.listen_addr"},
 		{name: "listen addr port out of range", old: "listen_addr: 127.0.0.1:8080", new: "listen_addr: 127.0.0.1:70000", wantKey: "gateway.listen_addr"},
 		{name: "listen addr non-numeric port", old: "listen_addr: 127.0.0.1:8080", new: "listen_addr: 127.0.0.1:http", wantKey: "gateway.listen_addr"},
+		{name: "empty producer id", old: "id: php-dms-server", new: `id: ""`, wantKey: "producers[0].id"},
+		{name: "producer key too short", old: "key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4", new: "key_sha256: deadbeef", wantKey: "key_sha256"},
+		{name: "producer key uppercase", old: "key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4", new: "key_sha256: 1052530431D0D8B11A30423283E093FE532F1500E1131663D67941B9861137C4", wantKey: "key_sha256"},
+		{name: "no active producer", old: "active: true", new: "active: false", wantKey: "at least one active"},
 	}
 
 	for _, testCase := range tests {
@@ -161,9 +300,60 @@ func TestLoadInvalidValues(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsDuplicateProducerKey 确保重复 key_sha256 在启动阶段即被拒绝。
+func TestLoadRejectsDuplicateProducerKey(t *testing.T) {
+	content := strings.Replace(validYAML, `    producers:
+      - id: php-dms-server
+        key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4
+        active: true
+`, `    producers:
+      - id: php-dms-server
+        key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4
+        active: true
+      - id: another-producer
+        key_sha256: 1052530431d0d8b11a30423283e093fe532f1500e1131663d67941b9861137c4
+        active: true
+`, 1)
+
+	_, err := Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error for duplicate key_sha256")
+	}
+	if !strings.Contains(err.Error(), "key_sha256") || !strings.Contains(err.Error(), "unique") {
+		t.Fatalf("Load() error = %q, want it to mention duplicate key_sha256", err)
+	}
+}
+
 // TestLoadExampleConfig 确保仓库内的配置模板始终可被加载。
 func TestLoadExampleConfig(t *testing.T) {
 	if _, err := Load(filepath.Join("..", "..", "configs", "config.example.yaml")); err != nil {
 		t.Fatalf("Load(config.example.yaml) error = %v", err)
+	}
+}
+
+// TestLoadEmailSSL 确保 email.ssl 能正确解析，区分隐式 TLS（465）与 STARTTLS（587）。
+func TestLoadEmailSSL(t *testing.T) {
+	cases := []struct {
+		name    string
+		sslLine string
+		want    bool
+	}{
+		{name: "ssl true", sslLine: "  ssl: true\n", want: true},
+		{name: "ssl false", sslLine: "  ssl: false\n", want: false},
+		{name: "ssl omitted", sslLine: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := strings.Replace(validYAML, "  ssl: false\n", tc.sslLine, 1)
+
+			cfg, err := Load(writeConfig(t, content))
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.Email.SSL != tc.want {
+				t.Fatalf("Email.SSL = %v, want %v", cfg.Email.SSL, tc.want)
+			}
+		})
 	}
 }

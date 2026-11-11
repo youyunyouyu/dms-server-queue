@@ -83,33 +83,94 @@ func toMap(fields []port.Field) map[string]any {
 	return result
 }
 
-func TestHandlePingRejectsInvalidPayload(t *testing.T) {
-	worker := &Worker{}
-	envelope := task.Envelope{Data: json.RawMessage(`{"message":`)}
-	if err := worker.handlePing(envelope); err == nil {
-		t.Fatal("handlePing() error = nil, want payload decode error")
-	}
-}
+// ---------- 永久/可恢复错误分类测试 ----------
 
-func TestHandleRejectsInvalidEnvelopeJSON(t *testing.T) {
+func TestHandleRejectsInvalidEnvelopeJSONAsPermanent(t *testing.T) {
+	// 信封 JSON 非法 → 永久失败 → asynq.SkipRetry。
 	logger := &recordingLogger{}
 	worker := &Worker{logger: logger, registry: task.NewRegistry()}
 
 	asynqTask := asynq.NewTask(string(task.TypeSystemPing), []byte(`{"schema_version":`))
-	if err := worker.handle(context.Background(), asynqTask); err == nil {
-		t.Fatal("handle() error = nil, want envelope decode error")
+	if err := worker.handle(context.Background(), asynqTask); err != asynq.SkipRetry {
+		t.Fatalf("handle() error = %v, want asynq.SkipRetry (permanent)", err)
 	}
 	if len(logger.errs) != 1 {
 		t.Fatalf("logged %d error records, want 1", len(logger.errs))
+	}
+	if !strings.Contains(logger.errs[0].msg, "permanent") {
+		t.Fatalf("log msg = %q, want 'permanent' marker", logger.errs[0].msg)
 	}
 	if got := worker.inFlight.Load(); got != 0 {
 		t.Fatalf("inFlight = %d, want 0 after handle returned", got)
 	}
 }
 
-func TestHandleLogsBaselineFieldsOnSuccess(t *testing.T) {
+func TestHandleRejectsUnregisteredTaskTypeAsPermanent(t *testing.T) {
+	// 未注册 task_type → PermanentError → SkipRetry（防御兜底）。
 	logger := &recordingLogger{}
 	worker := &Worker{logger: logger, registry: task.NewRegistry()}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr", "", json.RawMessage(`{"message":"x"}`))
+	payload, _ := json.Marshal(envelope)
+	asynqTask := asynq.NewTask("unknown:task", payload)
+	if err := worker.handle(context.Background(), asynqTask); err != asynq.SkipRetry {
+		t.Fatalf("handle() error = %v, want asynq.SkipRetry (permanent)", err)
+	}
+}
+
+func TestHandlePermanentErrorFromHandlerReturnsSkipRetry(t *testing.T) {
+	// Handler 内部返回 PermanentError → Worker 翻译为 SkipRetry。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+		return task.NewPermanent(errors.New("business says no"))
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-1", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != asynq.SkipRetry {
+		t.Fatalf("handle() error = %v, want asynq.SkipRetry", err)
+	}
+	if len(logger.errs) != 1 {
+		t.Fatalf("logged %d errors, want 1", len(logger.errs))
+	}
+	if !strings.Contains(logger.errs[0].msg, "permanent") {
+		t.Fatalf("log msg = %q, want 'permanent' marker", logger.errs[0].msg)
+	}
+}
+
+func TestHandleRecoverableErrorFromHandlerReturnsError(t *testing.T) {
+	// Handler 返回普通 error → Worker 原样返回（Asynq 走指数退避重试）。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+		return errors.New("temporary resource issue")
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-1", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil {
+		t.Fatal("handle() error = nil, want recoverable error")
+	}
+	if errors.Is(err, asynq.SkipRetry) {
+		t.Fatal("handle() returned SkipRetry, want plain error for recoverable failure")
+	}
+}
+
+// ---------- happy path 日志基线字段 ----------
+
+func TestHandleLogsBaselineFieldsOnSuccess(t *testing.T) {
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
+	worker := &Worker{logger: logger, registry: registry}
 
 	data := json.RawMessage(`{"message":"hello"}`)
 	envelope := task.NewEnvelope(task.DefaultProducerID, "correlation-1", "", data)
@@ -129,14 +190,7 @@ func TestHandleLogsBaselineFieldsOnSuccess(t *testing.T) {
 	}
 
 	fields := logger.info[0].fields
-	for _, key := range []string{
-		"task_id",
-		"task_type",
-		"queue",
-		"producer_id",
-		"correlation_id",
-		"elapsed_ms",
-	} {
+	for _, key := range []string{"task_id", "task_type", "queue", "producer_id", "correlation_id", "elapsed_ms"} {
 		if _, ok := fields[key]; !ok {
 			t.Fatalf("log field %q missing from %+v", key, fields)
 		}
@@ -152,21 +206,17 @@ func TestHandleLogsBaselineFieldsOnSuccess(t *testing.T) {
 	}
 }
 
-func TestDispatchRejectsUnregisteredType(t *testing.T) {
-	worker := &Worker{}
-
-	if err := worker.dispatch(task.Definition{Type: task.Type("unknown:task")}, task.Envelope{}); err == nil {
-		t.Fatal("dispatch() error = nil, want unregistered handler error")
-	}
-}
+// ---------- Run 关闭三阶段日志 ----------
 
 func TestRunLogsShutdownPhasesInOrder(t *testing.T) {
 	logger := &recordingLogger{}
 	server := newFakeServer()
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
 	worker := &Worker{
 		server:          server,
 		logger:          logger,
-		registry:        task.NewRegistry(),
+		registry:        registry,
 		shutdownTimeout: 30 * time.Second,
 	}
 	// 模拟收到信号时仍有 1 个在途任务。
@@ -223,10 +273,12 @@ func TestRunLogsShutdownPhasesInOrder(t *testing.T) {
 func TestRunWithoutInFlightTasksStopsCleanly(t *testing.T) {
 	logger := &recordingLogger{}
 	server := newFakeServer()
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error { return nil })
 	worker := &Worker{
 		server:          server,
 		logger:          logger,
-		registry:        task.NewRegistry(),
+		registry:        registry,
 		shutdownTimeout: 30 * time.Second,
 	}
 
@@ -294,5 +346,211 @@ func TestHandleInFlightCounterIsConcurrencySafe(t *testing.T) {
 
 	if got := worker.inFlight.Load(); got != 0 {
 		t.Fatalf("inFlight = %d, want 0 after all handlers returned", got)
+	}
+}
+
+// ---------- context.WithTimeout 安全网 ----------
+
+func TestHandlePassesTimeoutContextToHandler(t *testing.T) {
+	// Worker 应把 context.WithTimeout(ctx, definition.Timeout) 的结果传给 Handler，
+	// 而不是原始 ctx；验证 Handler 收到的 ctx 携带了 deadline。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	var receivedHasDeadline bool
+	var receivedTimeout time.Duration
+	registry.RegisterHandler(task.TypeSystemPing, func(ctx context.Context, _ task.Envelope) error {
+		deadline, ok := ctx.Deadline()
+		receivedHasDeadline = ok
+		if ok {
+			receivedTimeout = time.Until(deadline)
+		}
+		return nil
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-1", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != nil {
+		t.Fatalf("handle() error = %v, want nil", err)
+	}
+	if !receivedHasDeadline {
+		t.Fatal("handler ctx has no deadline, want context.WithTimeout safety net")
+	}
+	// definition.Timeout 是 30s，实际值可能略小于但不低于 29s（因为 time.Until 计算的是剩余时间）。
+	if receivedTimeout <= 29*time.Second {
+		t.Fatalf("handler ctx deadline = %v, want approximately 30s (definition.Timeout)", receivedTimeout)
+	}
+}
+
+func TestHandleTimeoutErrorLogsDeadlineExceededField(t *testing.T) {
+	// Handler 返回 context.DeadlineExceeded → Worker 日志应带 deadline_exceeded: true，
+	// 且错误分类为可恢复（不 SkipRetry，走 Asynq 重试）。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(ctx context.Context, _ task.Envelope) error {
+		// 直接返回 DeadlineExceeded 模拟超时场景
+		return context.DeadlineExceeded
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-timeout", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil {
+		t.Fatal("handle() error = nil, want DeadlineExceeded propagates")
+	}
+	if errors.Is(err, asynq.SkipRetry) {
+		t.Fatal("handle() returned SkipRetry, timeout is recoverable — should not skip retry")
+	}
+
+	// 验证错误日志有 deadline_exceeded 字段。
+	if len(logger.errs) != 1 {
+		t.Fatalf("logged %d error records, want 1", len(logger.errs))
+	}
+	if got, ok := logger.errs[0].fields["deadline_exceeded"]; !ok {
+		t.Fatalf("log missing deadline_exceeded field; fields = %+v", logger.errs[0].fields)
+	} else if got != true {
+		t.Fatalf("deadline_exceeded = %v, want true", got)
+	}
+	if !strings.Contains(logger.errs[0].msg, "task failed") || strings.Contains(logger.errs[0].msg, "permanent") {
+		t.Fatalf("log msg = %q, want non-permanent failure", logger.errs[0].msg)
+	}
+}
+
+func TestHandleRecoverableErrorDoesNotLogDeadlineExceeded(t *testing.T) {
+	// Handler 返回普通 error → Worker 日志不应带 deadline_exceeded 字段。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+		return errors.New("downstream service unavailable")
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-plain", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	_ = worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if len(logger.errs) != 1 {
+		t.Fatalf("logged %d error records, want 1", len(logger.errs))
+	}
+	if _, ok := logger.errs[0].fields["deadline_exceeded"]; ok {
+		t.Fatalf("log unexpectedly has deadline_exceeded field for non-timeout error; fields = %+v", logger.errs[0].fields)
+	}
+}
+
+// ---------- retry 耗尽 WARN 日志 ----------
+
+func TestHandlePermanentErrorDoesNotLogRetryWarn(t *testing.T) {
+	// Handler 返回 PermanentError → SkipRetry 直达 dead → 没有重试过程，
+	// 不应输出 "task exhausting retries" WARN（WARN 只在可恢复错误即将耗尽时触发）。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+		return task.NewPermanent(errors.New("business rule violation"))
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-perm-warn", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err != asynq.SkipRetry {
+		t.Fatalf("handle() error = %v, want asynq.SkipRetry", err)
+	}
+
+	// recordingLogger 的 Warn 存在 info 字段里；检查没有 WARN 消息。
+	for _, record := range logger.info {
+		if record.msg == "task exhausting retries" {
+			t.Fatalf("unexpected WARN for permanent error; record = %+v", record)
+		}
+	}
+}
+
+func TestHandleFirstRecoverableErrorDoesNotLogRetryWarn(t *testing.T) {
+	// Handler 返回普通可恢复错误，但 retry_count=0（首次执行失败），
+	// MaxRetry=5 → WARN 条件 retry_count >= 4 不满足 → 不输出 WARN。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+		return errors.New("temporary glitch")
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-recoverable-warn", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil || errors.Is(err, asynq.SkipRetry) {
+		t.Fatalf("handle() error = %v, want recoverable error", err)
+	}
+
+	// recordingLogger 的 Warn 存在 info 字段里；检查没有 WARN 消息。
+	for _, record := range logger.info {
+		if record.msg == "task exhausting retries" {
+			t.Fatalf("unexpected WARN on first recoverable failure; record = %+v", record)
+		}
+	}
+}
+
+func TestHandleExhaustingRetriesLogsWarn(t *testing.T) {
+	// 用 MaxRetry=1 的临时 Registry，WARN 条件是 retry_count >= 0；
+	// 手动模拟 retry_count=0 即将耗尽的场景（MaxRetry=1 时 retry_count=0 就是最后一次重试）。
+	// 由于 asynq.GetRetryCount 是从内部 metadata 读取，单元测试里无法直接设置，
+	// 本测试通过临时修改 definition.MaxRetry 为 1 来让条件更宽松。
+	// 注意：context.Background() 下 GetRetryCount 返回 0，WARN 条件 0 >= 1-1=0 成立。
+	logger := &recordingLogger{}
+	registry := task.NewRegistry()
+	// 覆盖 MaxRetry 为 1，这样 retry_count=0 >= 0 就触发 WARN
+	registry.RegisterType(task.Definition{
+		Type:            task.TypeSystemPing,
+		DefaultQueue:    task.QueueDefault,
+		Timeout:         30 * time.Second,
+		MaxRetry:        1, // 最后一次重试就是 retry_count=0（只执行 2 次：首次 + 1 次 retry）
+		AllowedQueues:   []string{task.QueueDefault},
+		ValidatePayload: func(_ json.RawMessage) error { return nil },
+		Handler: func(_ context.Context, _ task.Envelope) error {
+			return errors.New("service down")
+		},
+	})
+	worker := &Worker{logger: logger, registry: registry}
+
+	data := json.RawMessage(`{"message":"hello"}`)
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-warn-hit", "", data)
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil || errors.Is(err, asynq.SkipRetry) {
+		t.Fatalf("handle() error = %v, want recoverable error", err)
+	}
+
+	// 断言 WARN 日志存在且字段正确。
+	var foundWarn bool
+	for _, record := range logger.info {
+		if record.msg == "task exhausting retries" {
+			foundWarn = true
+			if got, ok := record.fields["retry_count"]; !ok || got != 0 {
+				t.Fatalf("WARN retry_count = %v (ok=%v), want 0; fields = %+v", got, ok, record.fields)
+			}
+			if got, ok := record.fields["max_retry"]; !ok || got != 1 {
+				t.Fatalf("WARN max_retry = %v (ok=%v), want 1; fields = %+v", got, ok, record.fields)
+			}
+			if _, ok := record.fields["task_id"]; !ok {
+				t.Fatalf("WARN missing task_id; fields = %+v", record.fields)
+			}
+			if _, ok := record.fields["task_type"]; !ok {
+				t.Fatalf("WARN missing task_type; fields = %+v", record.fields)
+			}
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatal("expected WARN 'task exhausting retries' was not logged")
 	}
 }
