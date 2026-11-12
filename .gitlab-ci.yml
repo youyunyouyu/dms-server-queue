@@ -36,5 +36,5 @@ test:
 # 镜像构建：tag 取完整 commit SHA，写入 OCI 标签保证可追溯。仅 main/develop 与 MR 执行。
 build:
   extends: .docker-publish
-  image: docker:27-cli
+#  image: docker:27-cli
   
