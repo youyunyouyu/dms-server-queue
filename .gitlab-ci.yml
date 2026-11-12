@@ -1,4 +1,7 @@
-# GitLab CI 五阶段流水线：lint → race 单测 → govulncheck → Redis 集成测试 → 镜像构建。
+include:
+  - project: 'server/devops-ci-templates'
+    file: '/templates/docker-publish.yml'
+
 # 顺序由 stages 关键字保证，任一步失败即中断。工具版本受控，镜像 tag = commit SHA。
 stages:
   - test
@@ -32,15 +35,6 @@ test:
 
 # 镜像构建：tag 取完整 commit SHA，写入 OCI 标签保证可追溯。仅 main/develop 与 MR 执行。
 build:
-  stage: build
+  extends: .docker-publish
   image: docker:27-cli
-  services:
-    - name: docker:27-dind
-      command: ["--tls=false"]
-
-  script:
-    - go version
-    - go env GOPROXY
-    - docker build --build-arg VERSION=$CI_COMMIT_SHA -t dms-server-queue:$CI_COMMIT_SHA .
-  rules:
-    - if: '$CI_COMMIT_BRANCH == "master"'
+  
