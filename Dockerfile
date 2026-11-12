@@ -2,7 +2,7 @@ FROM golang:1.27.3-alpine AS builder
 WORKDIR /src
 RUN apk add --no-cache ca-certificates git
 COPY go.mod go.sum ./
-RUN go env -w GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct
+RUN go env -w "GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct"
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/dms-server-queue ./cmd/dms-queue
