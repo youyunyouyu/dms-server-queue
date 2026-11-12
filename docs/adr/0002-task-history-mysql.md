@@ -12,17 +12,21 @@
 
 ## 决策
 
-1. **MySQL 只承担任务历史旁路**。新增表 `queue_task_history`，只由 Worker 在终态写入；不替代 Asynq 的 pending/retry/dead，也不替代现有两套 Redis 幂等存储。本期只实现成功终态，最终失败由后续故事在同一位置补齐。
+1. **MySQL 只承担任务历史旁路**。新增表 `queue_task_history`，只由 Worker 在终态写入；不替代 Asynq 的 pending/retry/dead，也不替代现有两套 Redis 幂等存储。成功终态与最终失败终态在同一位置写入；中间重试不写历史。
 2. **六边形边界**：Application 层只定义 `port.TaskHistory` 与 `port.TaskHistoryRecord`；`database/sql` 与 `github.com/go-sql-driver/mysql` 只出现在 `internal/adapter/outbound/mysql`；依赖装配只在 `cmd/dms-queue`。Domain/Application 不感知 MySQL。
 3. **写入语义为 best-effort**：
-   - 成功钩子位于 Worker 适配器（`internal/adapter/inbound/worker`），与任务结果解耦；MySQL 任何错误只输出 WARN，任务仍按成功返回。
+   - 终态钩子位于 Worker 适配器（`internal/adapter/inbound/worker`），与任务结果解耦；MySQL 任何错误只输出 WARN，任务仍按成功/失败原语义返回。
    - 写入使用 `context.WithoutCancel(ctx)` 派生独立 2s 超时，任务因超时被取消后仍能落库。
    - 日志只包含 `task_id`、`task_type`、`queue` 与错误摘要，不输出 DSN、密码或 `data`。
 4. **MySQL 不进入 readiness**：`/readyz` 仍只检查 Redis；MySQL 启动时不可达只输出一次 WARN 并禁用历史写入，Worker 正常启动与消费。
 5. **配置遵循 ADR 0001**：`configs/config.yaml` 为唯一来源，新增可选 `mysql` 节；整节缺失即禁用历史并输出一次 WARN；敏感值只通过不入库的 YAML 或 Secret 只读挂载注入，不实现环境变量覆盖，也不提交到 Git。
-6. **DDL 与应用权限分离**：表结构只由仓库内 `migrations/0001_create_queue_task_history.sql` 提供，由运维人工执行；应用账号只需该表的 `SELECT`/`INSERT`/`UPDATE` 权限，不需要 `CREATE`/`ALTER`/`DROP`。不引入 ORM 与自动迁移框架。
+6. **DDL 与应用权限分离**：表结构只由仓库内 `migrations/0001_create_queue_task_history.sql` 与 `migrations/0002_add_queue_task_history_error_message.sql` 提供，由运维人工执行；应用账号只需该表的 `SELECT`/`INSERT`/`UPDATE` 权限，不需要 `CREATE`/`ALTER`/`DROP`。不引入 ORM 与自动迁移框架。
 7. **`task_id` 唯一 + UPSERT**：历史表以 `task_id` 为唯一键，重复写入用 `INSERT ... ON DUPLICATE KEY UPDATE` 覆盖为最后一次终态，重复消费不产生重复行。
 8. **`data` 原样存 JSON，单条上限 64KB**：超过 65536 字节时 `data` 置 `NULL`、`data_truncated = 1` 并输出 WARN；不因载荷过大改变任务结果。
+9. **最终失败判定与原因**：
+   - 永久错误（未注册类型、信封非法、Handler 未注入、`PermanentError`）立即写 `failed`；可恢复错误仅在 Asynq 不再重试（`retry_count >= asynq.GetMaxRetry`，不可用时回退注册表 `MaxRetry`，含超时耗尽）时写 `failed`。
+   - `error_message` 入库前截断到 1024 字节并保证 UTF-8 有效，对 `password/passwd/token/secret/authorization/cookie/api_key` 形式的键值脱敏为 `***`。
+   - 中间重试不产生历史行；成功记录不写 `error_message`（`NULL`）。
 
 ## 表结构
 
@@ -41,6 +45,7 @@ CREATE TABLE IF NOT EXISTS queue_task_history (
     duration_ms    BIGINT       NOT NULL DEFAULT 0,
     data           JSON         NULL,
     data_truncated TINYINT(1)   NOT NULL DEFAULT 0,
+    error_message  VARCHAR(1024) NULL,
     created_at     DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
     updated_at     DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
     PRIMARY KEY (id),
@@ -49,6 +54,7 @@ CREATE TABLE IF NOT EXISTS queue_task_history (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 ```
 
+- `error_message` 由 `migrations/0002_add_queue_task_history_error_message.sql` 以 `ALTER TABLE` 追加，只在 `failed` 终态写入；成功记录为 `NULL`。
 - `completed_at` 索引用于后续「保留 90 天 + 按批清理」故事，不改变本期写入语义。
 - `data` 使用 MySQL `JSON` 类型；`created_at`/`updated_at` 由数据库维护，应用不写。
 
@@ -92,18 +98,19 @@ Removal or replacement plan: 若未来引入统一数据访问层，需先提出
 正面：
 
 - 成功与最终失败都有可长期查询的 `task_id` 维度记录，不再依赖 Redis 的短暂状态。
-- 历史写入与任务结果彻底解耦，MySQL 故障不会把成功任务拖成失败。
+- 历史写入与任务结果彻底解耦，MySQL 故障不会把成功任务拖成失败，也不会改变失败任务的 dead/返回语义。
 - DDL 人工执行 + 最小权限，降低误改表结构与权限过大的风险。
 
 负面与风险：
 
 - 多了一套需要运维的存储与账号；数据库不可达期间的历史会永久缺失（best-effort，不补录、不重试历史写入）。
-- 成功钩子位于 Worker 内，Worker 崩溃在「任务完成」与「历史写入」之间的时间窗会导致该条历史缺失。
-- `data` 可能包含收件人、URL 等业务数据，历史表本身需要按业务数据等级管理访问权限。
+- 终态钩子位于 Worker 内，Worker 崩溃在「任务完成」与「历史写入」之间的时间窗会导致该条历史缺失。
+- `data` 可能包含收件人、URL 等业务数据，且按 2026-11-11 用户决策保持原样入库（不脱敏）；历史表本身需要按业务数据等级管理访问权限（见 D-019）。
+- `error_message` 的脱敏基于「敏感键名 + 分隔符」模式，能覆盖常见 `key=value`/JSON/Authorization 形式，但无法保证识别任意自由文本中的秘密；因此任务错误信息仍不应主动拼接敏感值。
 - UPSERT 使用 `VALUES()` 语法：MySQL 8.0.20 起标记为 deprecated（仍可用）。未来大版本移除时需改为 `INSERT ... AS new` 别名语法。
 
 ## 迁移与回滚
 
-- 上线前由运维在目标库执行 `migrations/0001_create_queue_task_history.sql`，并创建只有该表读写权限的账号。
-- 回滚时先移除 `configs/config.yaml` 的 `mysql` 节（历史立即禁用、进程正常启动），再按需停用账号；表可保留，不影响队列与任务执行。
+- 上线前由运维在目标库依次执行 `migrations/0001_create_queue_task_history.sql` 与 `migrations/0002_add_queue_task_history_error_message.sql`，并创建只有该表读写权限的账号。0002 只新增可空列，对既有数据与 5.1 成功写入无破坏性影响。
+- 回滚时先移除 `configs/config.yaml` 的 `mysql` 节（历史立即禁用、进程正常启动），再按需停用账号；表与 `error_message` 列可保留，不影响队列与任务执行。若必须回退列，需人工执行 DDL 并确认无查询依赖。
 - 本期不提供历史数据回填；上线前结束的任务不补录。

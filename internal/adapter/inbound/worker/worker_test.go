@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hibiken/asynq"
 
@@ -666,6 +667,9 @@ func TestHandleWritesSuccessHistory(t *testing.T) {
 	if record.RetryCount != 0 {
 		t.Fatalf("RetryCount = %d, want 0", record.RetryCount)
 	}
+	if record.ErrorMessage != "" {
+		t.Fatalf("ErrorMessage = %q, want empty for succeeded record", record.ErrorMessage)
+	}
 }
 
 // TestHandleHistoryErrorDoesNotFailTask 验证历史写入失败只输出 WARN，不改变任务成功结果。
@@ -751,4 +755,390 @@ func TestHandleWithoutHistoryDoesNotPanic(t *testing.T) {
 	if logger.countMessage("task history write failed") != 0 {
 		t.Fatal("unexpected history WARN when history port is nil")
 	}
+}
+
+// ---------- 最终失败终态历史写入 ----------
+
+// permanentFailureCase 描述一条永久失败路径及其期望的历史错误摘要。
+type permanentFailureCase struct {
+	name          string
+	setup         func() *task.Registry
+	taskType      string
+	payload       []byte
+	wantMessage   string
+	wantEnveloped bool // 信封是否可用（决定 producer/correlation 是否有值）
+}
+
+// TestHandlePermanentPathsWriteSingleFailedRecord 覆盖五类永久失败路径：
+// 未注册类型、信封 JSON 非法、信封校验失败、Handler 未注入、Handler 返回 PermanentError。
+// 每条路径都必须 SkipRetry 并只写一条 status=failed 且 error_message 非空的记录。
+func TestHandlePermanentPathsWriteSingleFailedRecord(t *testing.T) {
+	validPayload := func() []byte {
+		envelope := task.NewEnvelope(task.DefaultProducerID, "corr-permanent", "", json.RawMessage(`{"message":"x"}`))
+		payload, err := json.Marshal(envelope)
+		if err != nil {
+			t.Fatalf("marshal envelope: %v", err)
+		}
+		return payload
+	}
+
+	cases := []permanentFailureCase{
+		{
+			name:        "未注册类型",
+			setup:       task.NewRegistry,
+			taskType:    "unknown:task",
+			payload:     validPayload(),
+			wantMessage: "not registered",
+		},
+		{
+			name:        "信封 JSON 非法",
+			setup:       task.NewRegistry,
+			taskType:    string(task.TypeSystemPing),
+			payload:     []byte(`{"schema_version":`),
+			wantMessage: "decode task envelope",
+		},
+		{
+			name:     "信封校验失败",
+			setup:    task.NewRegistry,
+			taskType: string(task.TypeSystemPing),
+			payload: func() []byte {
+				envelope := task.NewEnvelope(task.DefaultProducerID, "corr-invalid-schema", "", json.RawMessage(`{"message":"x"}`))
+				envelope.SchemaVersion = 99
+				payload, _ := json.Marshal(envelope)
+				return payload
+			}(),
+			wantMessage:   "validate task envelope",
+			wantEnveloped: true,
+		},
+		{
+			name:          "Handler 未注入",
+			setup:         task.NewRegistry,
+			taskType:      string(task.TypeSystemPing),
+			payload:       validPayload(),
+			wantMessage:   "no registered handler",
+			wantEnveloped: true,
+		},
+		{
+			name: "Handler 返回 PermanentError",
+			setup: func() *task.Registry {
+				registry := task.NewRegistry()
+				registry.RegisterHandler(task.TypeSystemPing, func(_ context.Context, _ task.Envelope) error {
+					return task.NewPermanent(errors.New("business rule violation"))
+				})
+				return registry
+			},
+			taskType:      string(task.TypeSystemPing),
+			payload:       validPayload(),
+			wantMessage:   "business rule violation",
+			wantEnveloped: true,
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			logger := &recordingLogger{}
+			history := &fakeHistory{}
+			worker := &Worker{
+				logger:         logger,
+				registry:       testCase.setup(),
+				history:        history,
+				historyTimeout: time.Second,
+			}
+
+			err := worker.handle(context.Background(), asynq.NewTask(testCase.taskType, testCase.payload))
+			if err != asynq.SkipRetry {
+				t.Fatalf("handle() error = %v, want asynq.SkipRetry", err)
+			}
+
+			records := history.snapshot()
+			if len(records) != 1 {
+				t.Fatalf("history records = %d, want exactly 1 failed record", len(records))
+			}
+			record := records[0]
+			if record.Status != port.TaskHistoryStatusFailed {
+				t.Fatalf("Status = %q, want %q", record.Status, port.TaskHistoryStatusFailed)
+			}
+			if record.ErrorMessage == "" {
+				t.Fatal("ErrorMessage is empty, want failure reason")
+			}
+			if !strings.Contains(record.ErrorMessage, testCase.wantMessage) {
+				t.Fatalf("ErrorMessage = %q, want contains %q", record.ErrorMessage, testCase.wantMessage)
+			}
+			if record.TaskType != testCase.taskType {
+				t.Fatalf("TaskType = %q, want %q", record.TaskType, testCase.taskType)
+			}
+			if testCase.wantEnveloped {
+				if record.ProducerID != task.DefaultProducerID {
+					t.Fatalf("ProducerID = %q, want %q", record.ProducerID, task.DefaultProducerID)
+				}
+				if record.CorrelationID == "" {
+					t.Fatal("CorrelationID is empty, want envelope correlation id")
+				}
+			} else if record.ProducerID != "" || record.CorrelationID != "" {
+				t.Fatalf("ProducerID/CorrelationID = %q/%q, want empty when envelope unavailable",
+					record.ProducerID, record.CorrelationID)
+			}
+			if record.StartedAt.IsZero() || record.CompletedAt.Before(record.StartedAt) {
+				t.Fatalf("times = %v/%v, want started before completed", record.StartedAt, record.CompletedAt)
+			}
+		})
+	}
+}
+
+// newRegistryWithRetry 构造 MaxRetry 可控的 system:ping 定义，便于覆盖重试中间态与最终态。
+func newRegistryWithRetry(maxRetry int, handler task.TaskHandler) *task.Registry {
+	registry := task.NewRegistry()
+	registry.RegisterType(task.Definition{
+		Type:            task.TypeSystemPing,
+		DefaultQueue:    task.QueueDefault,
+		Timeout:         30 * time.Second,
+		MaxRetry:        maxRetry,
+		AllowedQueues:   []string{task.QueueDefault},
+		ValidatePayload: func(_ json.RawMessage) error { return nil },
+		Handler:         handler,
+	})
+	return registry
+}
+
+// TestHandleRecoverableErrorBeforeFinalAttemptSkipsHistory 验证中间重试不写历史。
+func TestHandleRecoverableErrorBeforeFinalAttemptSkipsHistory(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{}
+	worker := &Worker{
+		logger: logger,
+		registry: newRegistryWithRetry(2, func(_ context.Context, _ task.Envelope) error {
+			return errors.New("temporary glitch")
+		}),
+		history:        history,
+		historyTimeout: time.Second,
+	}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-mid-retry", "", json.RawMessage(`{"message":"x"}`))
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil || errors.Is(err, asynq.SkipRetry) {
+		t.Fatalf("handle() error = %v, want recoverable error", err)
+	}
+	if records := history.snapshot(); len(records) != 0 {
+		t.Fatalf("history records = %d, want 0 for non-final attempt", len(records))
+	}
+}
+
+// TestHandleRecoverableErrorOnFinalAttemptWritesFailedHistory 验证重试耗尽时写一条 failed。
+// 单测无法注入 Asynq 的重试计数，因此用 MaxRetry=0（首次失败即最终失败）覆盖判定分支。
+func TestHandleRecoverableErrorOnFinalAttemptWritesFailedHistory(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{}
+	worker := &Worker{
+		logger: logger,
+		registry: newRegistryWithRetry(0, func(_ context.Context, _ task.Envelope) error {
+			return errors.New("service unavailable")
+		}),
+		history:        history,
+		historyTimeout: time.Second,
+	}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-final-retry", "", json.RawMessage(`{"message":"x"}`))
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil || errors.Is(err, asynq.SkipRetry) {
+		t.Fatalf("handle() error = %v, want recoverable error", err)
+	}
+
+	records := history.snapshot()
+	if len(records) != 1 {
+		t.Fatalf("history records = %d, want 1 failed record", len(records))
+	}
+	record := records[0]
+	if record.Status != port.TaskHistoryStatusFailed {
+		t.Fatalf("Status = %q, want %q", record.Status, port.TaskHistoryStatusFailed)
+	}
+	if !strings.Contains(record.ErrorMessage, "service unavailable") {
+		t.Fatalf("ErrorMessage = %q, want contains service unavailable", record.ErrorMessage)
+	}
+	if record.RetryCount != 0 {
+		t.Fatalf("RetryCount = %d, want 0", record.RetryCount)
+	}
+	if record.ProducerID != task.DefaultProducerID || record.CorrelationID != "corr-final-retry" {
+		t.Fatalf("ProducerID/CorrelationID = %q/%q, want %q/corr-final-retry",
+			record.ProducerID, record.CorrelationID, task.DefaultProducerID)
+	}
+}
+
+// TestHandleTimeoutOnFinalAttemptWritesFailedHistory 验证超时耗尽时写 failed 且错误摘要含超时原因。
+func TestHandleTimeoutOnFinalAttemptWritesFailedHistory(t *testing.T) {
+	logger := &recordingLogger{}
+	history := &fakeHistory{}
+	worker := &Worker{
+		logger: logger,
+		registry: newRegistryWithRetry(0, func(_ context.Context, _ task.Envelope) error {
+			return context.DeadlineExceeded
+		}),
+		history:        history,
+		historyTimeout: time.Second,
+	}
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "corr-timeout-final", "", json.RawMessage(`{"message":"x"}`))
+	payload, _ := json.Marshal(envelope)
+
+	err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+	if err == nil || errors.Is(err, asynq.SkipRetry) {
+		t.Fatalf("handle() error = %v, want recoverable DeadlineExceeded", err)
+	}
+
+	records := history.snapshot()
+	if len(records) != 1 {
+		t.Fatalf("history records = %d, want 1 failed record", len(records))
+	}
+	record := records[0]
+	if record.Status != port.TaskHistoryStatusFailed {
+		t.Fatalf("Status = %q, want %q", record.Status, port.TaskHistoryStatusFailed)
+	}
+	if !strings.Contains(record.ErrorMessage, "deadline exceeded") {
+		t.Fatalf("ErrorMessage = %q, want contains deadline exceeded", record.ErrorMessage)
+	}
+}
+
+// TestHandleHistoryWriteFailureDoesNotChangeFailureResult 验证 failed 写入失败只 WARN，返回值语义不变。
+func TestHandleHistoryWriteFailureDoesNotChangeFailureResult(t *testing.T) {
+	t.Run("永久错误仍返回 SkipRetry", func(t *testing.T) {
+		logger := &recordingLogger{}
+		history := &fakeHistory{err: errors.New("mysql unavailable")}
+		worker := &Worker{
+			logger:         logger,
+			registry:       task.NewRegistry(),
+			history:        history,
+			historyTimeout: time.Second,
+		}
+
+		envelope := task.NewEnvelope(task.DefaultProducerID, "corr-history-fail", "", json.RawMessage(`{"message":"x"}`))
+		payload, _ := json.Marshal(envelope)
+
+		if err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload)); err != asynq.SkipRetry {
+			t.Fatalf("handle() error = %v, want asynq.SkipRetry", err)
+		}
+		if logger.countMessage("task history write failed") != 1 {
+			t.Fatalf("history WARN = %d, want 1", logger.countMessage("task history write failed"))
+		}
+	})
+
+	t.Run("可恢复错误仍返回原错误", func(t *testing.T) {
+		logger := &recordingLogger{}
+		history := &fakeHistory{err: errors.New("mysql unavailable")}
+		workerErr := errors.New("downstream service unavailable")
+		worker := &Worker{
+			logger: logger,
+			registry: newRegistryWithRetry(0, func(_ context.Context, _ task.Envelope) error {
+				return workerErr
+			}),
+			history:        history,
+			historyTimeout: time.Second,
+		}
+
+		envelope := task.NewEnvelope(task.DefaultProducerID, "corr-history-fail-final", "", json.RawMessage(`{"message":"x"}`))
+		payload, _ := json.Marshal(envelope)
+
+		err := worker.handle(context.Background(), asynq.NewTask(string(task.TypeSystemPing), payload))
+		if !errors.Is(err, workerErr) {
+			t.Fatalf("handle() error = %v, want original %v", err, workerErr)
+		}
+		if logger.countMessage("task history write failed") != 1 {
+			t.Fatalf("history WARN = %d, want 1", logger.countMessage("task history write failed"))
+		}
+	})
+}
+
+// ---------- 失败原因脱敏与截断 ----------
+
+// TestSanitizeErrorMessageRedactsSensitiveValues 覆盖常见敏感键值形式的脱敏。
+func TestSanitizeErrorMessageRedactsSensitiveValues(t *testing.T) {
+	tests := []struct {
+		name     string
+		message  string
+		mustMask []string
+	}{
+		{
+			name:     "查询串形式的密码与 token",
+			message:  "request failed: password=hunter2&token=abc123&page=1",
+			mustMask: []string{"hunter2", "abc123"},
+		},
+		{
+			name:     "JSON 形式的 secret 与 api_key",
+			message:  `upstream response {"secret":"s3cr3t","api_key":"key-123"}`,
+			mustMask: []string{"s3cr3t", "key-123"},
+		},
+		{
+			name:     "Authorization Bearer 与 Cookie",
+			message:  "Authorization: Bearer header-token-456\nCookie: session=cookie-789",
+			mustMask: []string{"header-token-456", "cookie-789"},
+		},
+		{
+			name:     "passwd 形式",
+			message:  "connect failed passwd=legacy-pass",
+			mustMask: []string{"legacy-pass"},
+		},
+		{
+			name:     "复合键名 access_token 与 client_secret",
+			message:  "oauth failed access_token=at-123 client_secret=cs-456",
+			mustMask: []string{"at-123", "cs-456"},
+		},
+		{
+			name:     "X-API-Key 请求头",
+			message:  "X-API-Key: xkey-789",
+			mustMask: []string{"xkey-789"},
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			sanitized := sanitizeErrorMessage(errors.New(testCase.message))
+			for _, secret := range testCase.mustMask {
+				if strings.Contains(sanitized, secret) {
+					t.Fatalf("sanitized message still contains %q: %q", secret, sanitized)
+				}
+			}
+			if !strings.Contains(sanitized, "***") {
+				t.Fatalf("sanitized message = %q, want *** marker", sanitized)
+			}
+		})
+	}
+}
+
+// TestSanitizeErrorMessageKeepsNonSensitiveText 验证普通错误文本不被误伤。
+func TestSanitizeErrorMessageKeepsNonSensitiveText(t *testing.T) {
+	if got := sanitizeErrorMessage(nil); got != "" {
+		t.Fatalf("sanitizeErrorMessage(nil) = %q, want empty", got)
+	}
+
+	const message = "smtp dial tcp 10.0.0.1:465: connection refused"
+	if got := sanitizeErrorMessage(errors.New(message)); got != message {
+		t.Fatalf("sanitizeErrorMessage() = %q, want %q", got, message)
+	}
+}
+
+// TestSanitizeErrorMessageTruncatesToLimit 验证超长错误截断到 1024 字节且 UTF-8 有效。
+func TestSanitizeErrorMessageTruncatesToLimit(t *testing.T) {
+	t.Run("ASCII 超长", func(t *testing.T) {
+		message := strings.Repeat("x", 5000)
+		got := sanitizeErrorMessage(errors.New(message))
+		if len(got) != port.TaskHistoryMaxErrorMessageBytes {
+			t.Fatalf("len = %d, want %d", len(got), port.TaskHistoryMaxErrorMessageBytes)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatal("truncated message is not valid UTF-8")
+		}
+	})
+
+	t.Run("多字节字符截断", func(t *testing.T) {
+		message := strings.Repeat("中文错误", 1000)
+		got := sanitizeErrorMessage(errors.New(message))
+		if len(got) > port.TaskHistoryMaxErrorMessageBytes {
+			t.Fatalf("len = %d, want <= %d", len(got), port.TaskHistoryMaxErrorMessageBytes)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatal("truncated message is not valid UTF-8")
+		}
+	})
 }

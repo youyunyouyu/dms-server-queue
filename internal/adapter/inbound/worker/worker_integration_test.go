@@ -4,21 +4,27 @@ package worker
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/hibiken/asynq"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
 	asynqadapter "dms-server-queue/internal/adapter/outbound/asynq"
+	mysqladapter "dms-server-queue/internal/adapter/outbound/mysql"
 	apphandler "dms-server-queue/internal/application/handler"
 	"dms-server-queue/internal/application/port"
 	"dms-server-queue/internal/config"
@@ -32,20 +38,42 @@ const (
 	integrationRedisImage = "redis:7-alpine"
 	// integrationTimeout 是非重试场景的等待上限；重试状态轮询同样使用该值。
 	integrationTimeout = 15 * time.Second
+
+	// integrationMySQLDSNEnv 允许复用外部一次性 MySQL；未设置时尝试 Testcontainers。
+	integrationMySQLDSNEnv = "DMS_QUEUE_TEST_MYSQL_DSN"
+	// integrationMySQLImage 与历史适配器集成测试保持一致。
+	integrationMySQLImage = "mysql:8.4"
+	// 一次性容器凭据仅存在于测试进程，不进入仓库配置。
+	integrationMySQLUser     = "root"
+	integrationMySQLPassword = "integration-secret"
+	integrationMySQLDatabase = "dms_queue_test"
 )
 
 // integrationRedisAddr 由 TestMain 初始化，指向一次性 Redis 实例。
 var integrationRedisAddr string
 
+// 以下变量由 TestMain 初始化；MySQL 不可用时 skipReason 非空，历史相关用例 Skip。
+var (
+	integrationMySQLConfig     config.MySQLConfig
+	integrationMySQLDB         *sql.DB
+	integrationMySQLSkipReason string
+)
+
 // TestMain 默认启动一次性 Redis，测试结束后回收；设置地址环境变量时直接复用外部实例。
+// MySQL 为可选项：未设置 DSN 时尝试 Testcontainers，失败只记录原因，不阻塞非历史用例。
 func TestMain(m *testing.M) {
-	if addr := strings.TrimSpace(os.Getenv(integrationRedisAddrEnv)); addr != "" {
+	ctx := context.Background()
+
+	addr := strings.TrimSpace(os.Getenv(integrationRedisAddrEnv))
+	if addr != "" {
 		integrationRedisAddr = addr
 		log.Printf("integration tests use external redis at %s", integrationRedisAddr)
-		os.Exit(m.Run())
+		setupIntegrationMySQL(ctx)
+		code := m.Run()
+		teardownIntegrationMySQL()
+		os.Exit(code)
 	}
 
-	ctx := context.Background()
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        integrationRedisImage,
@@ -71,8 +99,11 @@ func TestMain(m *testing.M) {
 	integrationRedisAddr = net.JoinHostPort(host, port.Port())
 	log.Printf("integration redis ready at %s", integrationRedisAddr)
 
+	setupIntegrationMySQL(ctx)
+
 	code := m.Run()
 
+	teardownIntegrationMySQL()
 	terminateRedisContainer(container)
 	os.Exit(code)
 }
@@ -83,6 +114,285 @@ func terminateRedisContainer(container testcontainers.Container) {
 	defer cancel()
 	if err := container.Terminate(ctx); err != nil {
 		log.Printf("terminate redis test container: %v", err)
+	}
+}
+
+// integrationMySQLContainer 仅在 TestMain 启动 Testcontainers 时非空。
+var integrationMySQLContainer testcontainers.Container
+
+// setupIntegrationMySQL 准备可选的 MySQL（历史终态验证用）。
+// 优先复用 DMS_QUEUE_TEST_MYSQL_DSN；否则尝试 Testcontainers。
+// 任何失败都只记录原因并让历史用例 Skip，不影响 Redis 相关用例与 CI。
+func setupIntegrationMySQL(ctx context.Context) {
+	dsn := strings.TrimSpace(os.Getenv(integrationMySQLDSNEnv))
+	if dsn == "" {
+		container, containerDSN, err := startIntegrationMySQLContainer(ctx)
+		if err != nil {
+			// 容器可能已创建但启动/解析端口失败，先回收，避免 Testcontainers 泄漏。
+			if container != nil {
+				terminateCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				if terminateErr := container.Terminate(terminateCtx); terminateErr != nil {
+					log.Printf("terminate mysql test container: %v", terminateErr)
+				}
+				cancel()
+			}
+			integrationMySQLSkipReason = fmt.Sprintf("mysql unavailable（设置 %s 或启动 Docker 后重试）: %v", integrationMySQLDSNEnv, err)
+			log.Printf("skip worker history integration tests: %s", integrationMySQLSkipReason)
+			return
+		}
+		integrationMySQLContainer = container
+		dsn = containerDSN
+	}
+
+	cfg, normalizedDSN, err := integrationMySQLConfigFromDSN(dsn)
+	if err != nil {
+		integrationMySQLSkipReason = fmt.Sprintf("derive mysql config from DSN: %v", err)
+		log.Printf("skip worker history integration tests: %s", integrationMySQLSkipReason)
+		teardownIntegrationMySQL()
+		return
+	}
+
+	db, err := sql.Open("mysql", normalizedDSN)
+	if err != nil {
+		integrationMySQLSkipReason = fmt.Sprintf("open mysql: %v", err)
+		log.Printf("skip worker history integration tests: %s", integrationMySQLSkipReason)
+		teardownIntegrationMySQL()
+		return
+	}
+	if err := waitForIntegrationMySQL(db, 120*time.Second); err != nil {
+		integrationMySQLSkipReason = fmt.Sprintf("wait for mysql ready: %v", err)
+		log.Printf("skip worker history integration tests: %s", integrationMySQLSkipReason)
+		_ = db.Close()
+		teardownIntegrationMySQL()
+		return
+	}
+	if err := applyIntegrationMigrations(db); err != nil {
+		integrationMySQLSkipReason = fmt.Sprintf("apply migrations: %v", err)
+		log.Printf("skip worker history integration tests: %s", integrationMySQLSkipReason)
+		_ = db.Close()
+		teardownIntegrationMySQL()
+		return
+	}
+
+	integrationMySQLConfig = cfg
+	integrationMySQLDB = db
+	log.Printf("integration mysql ready for history assertions")
+}
+
+// teardownIntegrationMySQL 释放迁移连接与一次性容器；失败只记录。
+func teardownIntegrationMySQL() {
+	if integrationMySQLDB != nil {
+		if err := integrationMySQLDB.Close(); err != nil {
+			log.Printf("close mysql migration connection: %v", err)
+		}
+		integrationMySQLDB = nil
+	}
+	if integrationMySQLContainer != nil {
+		terminateCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := integrationMySQLContainer.Terminate(terminateCtx); err != nil {
+			log.Printf("terminate mysql test container: %v", err)
+		}
+		integrationMySQLContainer = nil
+	}
+}
+
+// startIntegrationMySQLContainer 启动一次性 MySQL，并返回 root 连接串。
+func startIntegrationMySQLContainer(ctx context.Context) (testcontainers.Container, string, error) {
+	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        integrationMySQLImage,
+			ExposedPorts: []string{"3306/tcp"},
+			Env: map[string]string{
+				"MYSQL_ROOT_PASSWORD": integrationMySQLPassword,
+				"MYSQL_DATABASE":      integrationMySQLDatabase,
+			},
+			WaitingFor: wait.ForListeningPort("3306/tcp").WithStartupTimeout(180 * time.Second),
+		},
+		Started: true,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("run container: %w", err)
+	}
+
+	host, err := container.Host(ctx)
+	if err != nil {
+		return container, "", fmt.Errorf("resolve container host: %w", err)
+	}
+	port, err := container.MappedPort(ctx, "3306/tcp")
+	if err != nil {
+		return container, "", fmt.Errorf("resolve container port: %w", err)
+	}
+
+	dsn := fmt.Sprintf("%s:%s@tcp(%s)/%s?parseTime=true&loc=UTC&charset=utf8mb4",
+		integrationMySQLUser,
+		integrationMySQLPassword,
+		net.JoinHostPort(host, port.Port()),
+		integrationMySQLDatabase,
+	)
+	return container, dsn, nil
+}
+
+// integrationMySQLConfigFromDSN 反解强类型配置，并强制 parseTime/loc 以正确扫描 DATETIME。
+func integrationMySQLConfigFromDSN(dsn string) (config.MySQLConfig, string, error) {
+	parsed, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return config.MySQLConfig{}, "", fmt.Errorf("parse DSN: %w", err)
+	}
+	if parsed.DBName == "" {
+		return config.MySQLConfig{}, "", fmt.Errorf("DSN must include a database name")
+	}
+
+	host, portText, err := net.SplitHostPort(parsed.Addr)
+	if err != nil {
+		return config.MySQLConfig{}, "", fmt.Errorf("DSN address must be host:port: %w", err)
+	}
+	portNumber, err := strconv.Atoi(portText)
+	if err != nil {
+		return config.MySQLConfig{}, "", fmt.Errorf("DSN port %q is not numeric: %w", portText, err)
+	}
+
+	parsed.ParseTime = true
+	parsed.Loc = time.UTC
+
+	return config.MySQLConfig{
+		Enabled:         true,
+		Host:            host,
+		Port:            portNumber,
+		Database:        parsed.DBName,
+		Username:        parsed.User,
+		Password:        parsed.Passwd,
+		MaxOpenConns:    10,
+		MaxIdleConns:    5,
+		ConnMaxLifetime: time.Hour,
+		WriteTimeout:    2 * time.Second,
+	}, parsed.FormatDSN(), nil
+}
+
+// waitForIntegrationMySQL 轮询 Ping，避免依赖容器日志文本。
+func waitForIntegrationMySQL(db *sql.DB, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		pingCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := db.PingContext(pingCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("mysql not ready after %s: %w", timeout, lastErr)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+// applyIntegrationMigrations 按文件名顺序执行 migrations/*.sql。
+// 复用外部 MySQL 时 0002 可能已执行过，MySQL 1060（重复列）视为已应用。
+func applyIntegrationMigrations(db *sql.DB) error {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "..", "..", "migrations", "*.sql"))
+	if err != nil {
+		return fmt.Errorf("glob migrations: %w", err)
+	}
+	if len(paths) == 0 {
+		return fmt.Errorf("no migration files found")
+	}
+	for _, path := range paths {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", filepath.Base(path), err)
+		}
+		if _, err := db.Exec(string(content)); err != nil {
+			var mysqlErr *mysqldriver.MySQLError
+			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1060 {
+				log.Printf("migration %s already applied, continue", filepath.Base(path))
+				continue
+			}
+			return fmt.Errorf("apply migration %s: %w", filepath.Base(path), err)
+		}
+	}
+	return nil
+}
+
+// newIntegrationHistory 构造真实 MySQL 历史适配器，并在用例开始前清空历史表。
+// MySQL 不可用时 Skip 当前用例，而不是让整个集成测试失败。
+func newIntegrationHistory(t *testing.T, logger port.Logger) *mysqladapter.History {
+	t.Helper()
+	if integrationMySQLSkipReason != "" {
+		t.Skip(integrationMySQLSkipReason)
+	}
+	if _, err := integrationMySQLDB.Exec("DELETE FROM queue_task_history"); err != nil {
+		t.Fatalf("reset queue_task_history: %v", err)
+	}
+	history, err := mysqladapter.New(integrationMySQLConfig, logger)
+	if err != nil {
+		t.Fatalf("mysql history New() error = %v, want nil", err)
+	}
+	t.Cleanup(func() {
+		if err := history.Close(); err != nil {
+			t.Errorf("history.Close() error = %v", err)
+		}
+	})
+	return history
+}
+
+// countHistoryRows 返回指定 task_id 的历史行数。
+func countHistoryRows(t *testing.T, taskID string) int {
+	t.Helper()
+	var count int
+	if err := integrationMySQLDB.QueryRow(
+		`SELECT COUNT(*) FROM queue_task_history WHERE task_id = ?`, taskID).Scan(&count); err != nil {
+		t.Fatalf("count history rows for %s: %v", taskID, err)
+	}
+	return count
+}
+
+// waitForHistoryRow 轮询等待历史行出现，返回 status/retry_count/error_message。
+func waitForHistoryRow(t *testing.T, taskID string) (string, int, sql.NullString) {
+	t.Helper()
+	deadline := time.Now().Add(integrationTimeout)
+	var lastErr error
+	for {
+		var (
+			status     string
+			retryCount int
+			errorMsg   sql.NullString
+		)
+		err := integrationMySQLDB.QueryRow(
+			`SELECT status, retry_count, error_message FROM queue_task_history WHERE task_id = ?`, taskID).
+			Scan(&status, &retryCount, &errorMsg)
+		if err == nil {
+			return status, retryCount, errorMsg
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for history row of task %s: %v", taskID, lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// waitForTaskFailureCount 轮询等待指定任务的 "task failed" 日志累计到 want 条。
+func waitForTaskFailureCount(t *testing.T, logger *integrationLogger, taskID string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(integrationTimeout)
+	for {
+		logger.mu.Lock()
+		count := 0
+		for _, record := range logger.records {
+			if record.msg == "task failed" && record.fields["task_id"] == taskID {
+				count++
+			}
+		}
+		logger.mu.Unlock()
+		if count >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("observed %d 'task failed' logs for task %s, want >= %d", count, taskID, want)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
@@ -183,8 +493,21 @@ func (quietAsynqLogger) Fatal(...interface{}) {}
 // startIntegrationWorker 启动真实 Worker，并返回幂等的停止函数。
 func startIntegrationWorker(t *testing.T, cfg config.Config, logger *integrationLogger) func() error {
 	t.Helper()
+	return startIntegrationWorkerWithHistory(t, cfg, logger, nil)
+}
 
-	worker := New(cfg, logger, quietAsynqLogger{}, newRegistryWithHandlers(), nil)
+// startIntegrationWorkerWithHistory 启动注入了指定历史端口的真实 Worker。
+func startIntegrationWorkerWithHistory(t *testing.T, cfg config.Config, logger *integrationLogger, history port.TaskHistory) func() error {
+	t.Helper()
+	return startIntegrationWorkerWithRegistry(t, cfg, logger, newRegistryWithHandlers(), history)
+}
+
+// startIntegrationWorkerWithRegistry 启动使用自定义注册表的真实 Worker，
+// 便于集成测试注册临时任务类型并注入历史端口。
+func startIntegrationWorkerWithRegistry(t *testing.T, cfg config.Config, logger *integrationLogger, registry *task.Registry, history port.TaskHistory) func() error {
+	t.Helper()
+
+	worker := New(cfg, logger, quietAsynqLogger{}, registry, history)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
@@ -681,5 +1004,268 @@ func assertNoWarnForTask(t *testing.T, logger *integrationLogger, taskID string)
 		if record.msg == "task exhausting retries" && record.fields["task_id"] == taskID {
 			t.Fatalf("unexpected WARN for task %s after first failure; record = %+v", taskID, record)
 		}
+	}
+}
+
+// ---------- 最终失败终态写入历史（真实 Redis + MySQL） ----------
+
+// TestPermanentFailureWritesFailedHistory 验证永久错误直达 dead 且只写一条 failed 历史。
+func TestPermanentFailureWritesFailedHistory(t *testing.T) {
+	cfg := integrationConfig()
+	logger := &integrationLogger{}
+	history := newIntegrationHistory(t, logger)
+	stop := startIntegrationWorkerWithHistory(t, cfg, logger, history)
+
+	client := asynq.NewClient(cfg.Redis)
+	defer func() { _ = client.Close() }()
+	inspector := asynq.NewInspector(cfg.Redis)
+	defer func() { _ = inspector.Close() }()
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "permanent-history", "", json.RawMessage(`{"message":"x"}`))
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	info, err := client.Enqueue(
+		asynq.NewTask("unknown:type", payload),
+		asynq.Queue(cfg.DefaultQueue),
+		asynq.MaxRetry(10),
+	)
+	if err != nil {
+		t.Fatalf("enqueue unknown type: %v", err)
+	}
+
+	logger.waitFor(t, "task failed (permanent)", func(fields map[string]any) bool {
+		return fields["task_id"] == info.ID
+	}, integrationTimeout)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateArchived, integrationTimeout)
+
+	status, _, errorMessage := waitForHistoryRow(t, info.ID)
+	if status != port.TaskHistoryStatusFailed {
+		t.Fatalf("history status = %q, want %q", status, port.TaskHistoryStatusFailed)
+	}
+	if !errorMessage.Valid || !strings.Contains(errorMessage.String, "not registered") {
+		t.Fatalf("error_message = %+v, want contains 'not registered'", errorMessage)
+	}
+	if got := countHistoryRows(t, info.ID); got != 1 {
+		t.Fatalf("history rows = %d, want 1", got)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("worker.Run() error = %v, want nil", err)
+	}
+}
+
+// TestRecoverableFailureWritesHistoryOnlyWhenRetriesExhausted 验证 MaxRetry=2 时：
+// 前两次失败不写历史，第三次（归档）写且只写一条 failed，retry_count=2。
+func TestRecoverableFailureWritesHistoryOnlyWhenRetriesExhausted(t *testing.T) {
+	const recoverableTaskType = task.Type("test:history:recoverable")
+
+	registry := newRegistryWithHandlers()
+	registry.RegisterType(task.Definition{
+		Type:            recoverableTaskType,
+		DefaultQueue:    task.QueueDefault,
+		Timeout:         30 * time.Second,
+		MaxRetry:        2,
+		AllowedQueues:   []string{task.QueueDefault},
+		ValidatePayload: func(_ json.RawMessage) error { return nil },
+		Handler: func(_ context.Context, _ task.Envelope) error {
+			return errors.New("temporary history failure")
+		},
+	})
+
+	cfg := integrationConfig()
+	logger := &integrationLogger{}
+	history := newIntegrationHistory(t, logger)
+	stop := startIntegrationWorkerWithRegistry(t, cfg, logger, registry, history)
+
+	client := asynq.NewClient(cfg.Redis)
+	defer func() { _ = client.Close() }()
+	inspector := asynq.NewInspector(cfg.Redis)
+	defer func() { _ = inspector.Close() }()
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "recoverable-history", "", json.RawMessage(`{}`))
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	info, err := client.Enqueue(
+		asynq.NewTask(string(recoverableTaskType), payload),
+		asynq.Queue(cfg.DefaultQueue),
+		asynq.MaxRetry(2),
+		asynq.Timeout(30*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("enqueue recoverable task: %v", err)
+	}
+
+	// 第一次失败（retry_count=0）→ 中间重试，不应写历史。
+	waitForTaskFailureCount(t, logger, info.ID, 1)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateRetry, integrationTimeout)
+	if got := countHistoryRows(t, info.ID); got != 0 {
+		t.Fatalf("history rows after first attempt = %d, want 0", got)
+	}
+
+	// 第二次失败（retry_count=1）→ 仍是中间重试。
+	if err := inspector.RunTask(cfg.DefaultQueue, info.ID); err != nil {
+		t.Fatalf("run first retry task %s: %v", info.ID, err)
+	}
+	waitForTaskFailureCount(t, logger, info.ID, 2)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateRetry, integrationTimeout)
+	if got := countHistoryRows(t, info.ID); got != 0 {
+		t.Fatalf("history rows after second attempt = %d, want 0", got)
+	}
+
+	// 第三次失败（retry_count=2，重试耗尽）→ 归档并写一条 failed。
+	if err := inspector.RunTask(cfg.DefaultQueue, info.ID); err != nil {
+		t.Fatalf("run second retry task %s: %v", info.ID, err)
+	}
+	waitForTaskFailureCount(t, logger, info.ID, 3)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateArchived, integrationTimeout)
+
+	status, retryCount, errorMessage := waitForHistoryRow(t, info.ID)
+	if status != port.TaskHistoryStatusFailed {
+		t.Fatalf("history status = %q, want %q", status, port.TaskHistoryStatusFailed)
+	}
+	if retryCount != 2 {
+		t.Fatalf("history retry_count = %d, want 2", retryCount)
+	}
+	if !errorMessage.Valid || !strings.Contains(errorMessage.String, "temporary history failure") {
+		t.Fatalf("error_message = %+v, want contains 'temporary history failure'", errorMessage)
+	}
+	if got := countHistoryRows(t, info.ID); got != 1 {
+		t.Fatalf("history rows = %d, want 1", got)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("worker.Run() error = %v, want nil", err)
+	}
+}
+
+// TestTimeoutExhaustionWritesFailedHistory 验证超时耗尽时写 failed 且 error_message 含超时原因。
+func TestTimeoutExhaustionWritesFailedHistory(t *testing.T) {
+	const timeoutTaskType = task.Type("test:history:timeout")
+	const handlerTimeout = 1 * time.Second
+
+	registry := newRegistryWithHandlers()
+	registry.RegisterType(task.Definition{
+		Type:            timeoutTaskType,
+		DefaultQueue:    task.QueueDefault,
+		Timeout:         handlerTimeout,
+		MaxRetry:        1,
+		AllowedQueues:   []string{task.QueueDefault},
+		ValidatePayload: func(_ json.RawMessage) error { return nil },
+		Handler: func(ctx context.Context, _ task.Envelope) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+
+	cfg := integrationConfig()
+	logger := &integrationLogger{}
+	history := newIntegrationHistory(t, logger)
+	stop := startIntegrationWorkerWithRegistry(t, cfg, logger, registry, history)
+
+	client := asynq.NewClient(cfg.Redis)
+	defer func() { _ = client.Close() }()
+	inspector := asynq.NewInspector(cfg.Redis)
+	defer func() { _ = inspector.Close() }()
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "timeout-history", "", json.RawMessage(`{}`))
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	info, err := client.Enqueue(
+		asynq.NewTask(string(timeoutTaskType), payload),
+		asynq.Queue(cfg.DefaultQueue),
+		asynq.MaxRetry(1),
+		asynq.Timeout(handlerTimeout),
+	)
+	if err != nil {
+		t.Fatalf("enqueue timeout task: %v", err)
+	}
+
+	// 第一次超时（retry_count=0）→ 中间重试，不写历史。
+	logger.waitFor(t, "task failed", func(fields map[string]any) bool {
+		return fields["task_id"] == info.ID && fields["deadline_exceeded"] == true
+	}, integrationTimeout)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateRetry, integrationTimeout)
+	if got := countHistoryRows(t, info.ID); got != 0 {
+		t.Fatalf("history rows after first timeout = %d, want 0", got)
+	}
+
+	// 第二次超时（retry_count=1，重试耗尽）→ 归档并写 failed。
+	if err := inspector.RunTask(cfg.DefaultQueue, info.ID); err != nil {
+		t.Fatalf("run timeout retry task %s: %v", info.ID, err)
+	}
+	waitForTaskFailureCount(t, logger, info.ID, 2)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateArchived, integrationTimeout)
+
+	status, retryCount, errorMessage := waitForHistoryRow(t, info.ID)
+	if status != port.TaskHistoryStatusFailed {
+		t.Fatalf("history status = %q, want %q", status, port.TaskHistoryStatusFailed)
+	}
+	if retryCount != 1 {
+		t.Fatalf("history retry_count = %d, want 1", retryCount)
+	}
+	if !errorMessage.Valid || !strings.Contains(errorMessage.String, "deadline exceeded") {
+		t.Fatalf("error_message = %+v, want contains 'deadline exceeded'", errorMessage)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("worker.Run() error = %v, want nil", err)
+	}
+}
+
+// TestHistoryWriteFailureKeepsArchiveSemantics 验证历史适配器不可用时：
+// 任务仍按原语义归档，Worker 只输出 WARN，且不产生历史行。
+func TestHistoryWriteFailureKeepsArchiveSemantics(t *testing.T) {
+	cfg := integrationConfig()
+	logger := &integrationLogger{}
+	history := newIntegrationHistory(t, logger)
+	// 主动关闭适配器，模拟 MySQL 瞬时不可用 / 连接池已关闭。
+	if err := history.Close(); err != nil {
+		t.Fatalf("close history: %v", err)
+	}
+	stop := startIntegrationWorkerWithHistory(t, cfg, logger, history)
+
+	client := asynq.NewClient(cfg.Redis)
+	defer func() { _ = client.Close() }()
+	inspector := asynq.NewInspector(cfg.Redis)
+	defer func() { _ = inspector.Close() }()
+
+	envelope := task.NewEnvelope(task.DefaultProducerID, "history-write-fail", "", json.RawMessage(`{"message":"x"}`))
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+
+	info, err := client.Enqueue(
+		asynq.NewTask("unknown:type", payload),
+		asynq.Queue(cfg.DefaultQueue),
+		asynq.MaxRetry(10),
+	)
+	if err != nil {
+		t.Fatalf("enqueue unknown type: %v", err)
+	}
+
+	logger.waitFor(t, "task failed (permanent)", func(fields map[string]any) bool {
+		return fields["task_id"] == info.ID
+	}, integrationTimeout)
+	waitForTaskState(t, inspector, cfg.DefaultQueue, info.ID, asynq.TaskStateArchived, integrationTimeout)
+	logger.waitFor(t, "task history write failed", func(fields map[string]any) bool {
+		return fields["task_id"] == info.ID
+	}, integrationTimeout)
+
+	if got := countHistoryRows(t, info.ID); got != 0 {
+		t.Fatalf("history rows = %d, want 0 when history adapter is closed", got)
+	}
+
+	if err := stop(); err != nil {
+		t.Fatalf("worker.Run() error = %v, want nil", err)
 	}
 }

@@ -20,12 +20,12 @@ import (
 const defaultWriteTimeout = 2 * time.Second
 
 // upsertTaskHistorySQL 按 task_id 覆盖终态，保证重复消费不产生重复行。
-// 使用 VALUES() 形式以兼容 MySQL 5.7 与 8.x；字段集合与 migrations/0001 保持一致。
+// 使用 VALUES() 形式以兼容 MySQL 5.7 与 8.x；字段集合与 migrations/0001、0002 保持一致。
 const upsertTaskHistorySQL = `
 INSERT INTO queue_task_history
     (task_id, task_type, queue, producer_id, correlation_id, retry_count, status,
-     started_at, completed_at, duration_ms, data, data_truncated)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     started_at, completed_at, duration_ms, data, data_truncated, error_message)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON DUPLICATE KEY UPDATE
     task_type      = VALUES(task_type),
     queue          = VALUES(queue),
@@ -37,7 +37,8 @@ ON DUPLICATE KEY UPDATE
     completed_at   = VALUES(completed_at),
     duration_ms    = VALUES(duration_ms),
     data           = VALUES(data),
-    data_truncated = VALUES(data_truncated)`
+    data_truncated = VALUES(data_truncated),
+    error_message  = VALUES(error_message)`
 
 // History 是 port.TaskHistory 的 MySQL 实现。
 type History struct {
@@ -96,6 +97,7 @@ func newDriverConfig(cfg config.MySQLConfig) *mysqldriver.Config {
 
 // Record 写入或覆盖一条任务终态记录。
 // data 超过 64KB 或已被调用方标记截断时置 NULL 并输出 WARN；
+// error_message 为空串时写 NULL，非空值由调用方负责截断与脱敏；
 // 返回的 error 只表示历史写入失败，调用方必须降级为 WARN，不得改变任务结果。
 func (h *History) Record(ctx context.Context, record port.TaskHistoryRecord) error {
 	truncated := record.DataTruncated || len(record.Data) > port.TaskHistoryMaxDataBytes
@@ -111,6 +113,12 @@ func (h *History) Record(ctx context.Context, record port.TaskHistoryRecord) err
 		data = string(record.Data)
 	}
 
+	// 空串写 NULL：成功终态没有失败原因，避免查询端把空串误当有效原因。
+	var errorMessage any
+	if record.ErrorMessage != "" {
+		errorMessage = record.ErrorMessage
+	}
+
 	_, err := h.db.ExecContext(ctx, upsertTaskHistorySQL,
 		record.TaskID,
 		record.TaskType,
@@ -124,6 +132,7 @@ func (h *History) Record(ctx context.Context, record port.TaskHistoryRecord) err
 		record.DurationMS,
 		data,
 		truncated,
+		errorMessage,
 	)
 	if err != nil {
 		return fmt.Errorf("upsert task history: %w", err)

@@ -142,22 +142,32 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 	definition, ok := w.registry.Lookup(task.Type(asynqTask.Type()))
 	if !ok {
 		// 未注册 task_type（防御兜底：正常 Gateway 已在 story 2.2 拦截）→ 永久失败、不重试。
+		retryCount, _ := asynq.GetRetryCount(ctx)
 		wrapped := task.NewPermanent(fmt.Errorf("task type %q is not registered", asynqTask.Type()))
 		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		// 缺信封时仍写记录（producer/correlation 留空），保证 dead 任务可按 task_id 追溯。
+		w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, nil,
+			port.TaskHistoryStatusFailed, sanitizeErrorMessage(wrapped))
 		return asynq.SkipRetry
 	}
 
 	envelope, err := decodeEnvelope(asynqTask.Payload())
 	if err != nil {
 		// 信封格式错误，不可能通过重试修复 → 永久失败。
+		retryCount, _ := asynq.GetRetryCount(ctx)
 		wrapped := task.NewPermanent(fmt.Errorf("decode task envelope: %w", err))
 		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, nil,
+			port.TaskHistoryStatusFailed, sanitizeErrorMessage(wrapped))
 		return asynq.SkipRetry
 	}
 	if err := envelope.Validate(); err != nil {
 		// 信封结构校验失败，不可能通过重试修复 → 永久失败。
+		retryCount, _ := asynq.GetRetryCount(ctx)
 		wrapped := task.NewPermanent(fmt.Errorf("validate task envelope: %w", err))
 		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, &envelope,
+			port.TaskHistoryStatusFailed, sanitizeErrorMessage(wrapped))
 		return asynq.SkipRetry
 	}
 
@@ -168,8 +178,11 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 
 	// Handler 为 nil（注册表定义了任务类型但没有注入 Handler）→ 视为业务缺失，永久失败。
 	if definition.Handler == nil {
+		retryCount, _ := asynq.GetRetryCount(ctx)
 		wrapped := task.NewPermanent(fmt.Errorf("task type %q has no registered handler", definition.Type))
 		w.logger.Error("task failed (permanent)", append(fields, port.F("elapsed_ms", elapsedMillis(startedAt)), port.F("error", wrapped))...)
+		w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, &envelope,
+			port.TaskHistoryStatusFailed, sanitizeErrorMessage(wrapped))
 		return asynq.SkipRetry
 	}
 
@@ -193,14 +206,30 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 		}
 
 		if task.IsPermanent(err) {
+			retryCount, _ := asynq.GetRetryCount(ctx)
 			w.logger.Error("task failed (permanent)", logFields...)
+			w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, &envelope,
+				port.TaskHistoryStatusFailed, sanitizeErrorMessage(err))
 			return asynq.SkipRetry
 		}
 
-		// 可恢复错误路径：即将耗尽重试次数时输出 WARN，方便运维提前发现重试风暴。
-		// WARN 条件：retry_count >= max_retry - 1（最后一次重试前或之后）。
+		// 可恢复错误路径：只有 Asynq 不再重试时才写 failed 终态。
+		// 以 asynq.GetMaxRetry 的实际值为准（Gateway 可显式传入 max_retry），不可用时回退注册表默认值，
+		// 避免把「中间重试」误判为最终失败。
 		retryCount, _ := asynq.GetRetryCount(ctx)
-		maxRetry := definition.MaxRetry
+		maxRetry, ok := asynq.GetMaxRetry(ctx)
+		if !ok {
+			maxRetry = definition.MaxRetry
+		}
+		finalAttempt := retryCount >= maxRetry
+		if finalAttempt {
+			w.logger.Error("task failed", append(logFields, port.F("retry_count", retryCount), port.F("max_retry", maxRetry))...)
+			w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, &envelope,
+				port.TaskHistoryStatusFailed, sanitizeErrorMessage(err))
+		}
+
+		// 即将耗尽重试次数时输出 WARN，方便运维提前发现重试风暴。
+		// WARN 条件：retry_count >= max_retry - 1（最后一次重试前或之后）。
 		if retryCount >= maxRetry-1 {
 			w.logger.Warn("task exhausting retries",
 				append(fields,
@@ -211,7 +240,9 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 			)
 		}
 
-		w.logger.Error("task failed", logFields...)
+		if !finalAttempt {
+			w.logger.Error("task failed", logFields...)
+		}
 		return err
 	}
 
@@ -219,14 +250,16 @@ func (w *Worker) handle(ctx context.Context, asynqTask *asynq.Task) error {
 
 	// 成功终态写入历史属于旁路：失败只 WARN，任务仍返回 nil（Redis 侧继续按成功删除）。
 	retryCount, _ := asynq.GetRetryCount(ctx)
-	w.recordSuccess(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, envelope)
+	w.recordTerminal(ctx, taskID, asynqTask.Type(), queue, retryCount, startedAt, &envelope,
+		port.TaskHistoryStatusSucceeded, "")
 	return nil
 }
 
-// recordSuccess 在任务成功后写入历史记录。
+// recordTerminal 在任务到达终态（成功或最终失败）后写入历史记录。
 // 使用 context.WithoutCancel 派生独立超时，避免任务因超时被取消后无法落库；
 // 任何错误只输出 WARN（含 task_id/task_type/queue），不改变任务结果。
-func (w *Worker) recordSuccess(ctx context.Context, taskID, taskType, queue string, retryCount int, startedAt time.Time, envelope task.Envelope) {
+// envelope 为 nil 表示信封不可用（未注册类型或解码失败），此时 producer/correlation/data 留空。
+func (w *Worker) recordTerminal(ctx context.Context, taskID, taskType, queue string, retryCount int, startedAt time.Time, envelope *task.Envelope, status, errorMessage string) {
 	if w.history == nil {
 		return
 	}
@@ -240,18 +273,21 @@ func (w *Worker) recordSuccess(ctx context.Context, taskID, taskType, queue stri
 
 	completedAt := time.Now()
 	record := port.TaskHistoryRecord{
-		TaskID:        taskID,
-		TaskType:      taskType,
-		Queue:         queue,
-		ProducerID:    envelope.ProducerID,
-		CorrelationID: envelope.CorrelationID,
-		RetryCount:    retryCount,
-		StartedAt:     startedAt,
-		CompletedAt:   completedAt,
-		DurationMS:    completedAt.Sub(startedAt).Milliseconds(),
-		Data:          envelope.Data,
-		DataTruncated: len(envelope.Data) > port.TaskHistoryMaxDataBytes,
-		Status:        port.TaskHistoryStatusSucceeded,
+		TaskID:       taskID,
+		TaskType:     taskType,
+		Queue:        queue,
+		RetryCount:   retryCount,
+		StartedAt:    startedAt,
+		CompletedAt:  completedAt,
+		DurationMS:   completedAt.Sub(startedAt).Milliseconds(),
+		Status:       status,
+		ErrorMessage: errorMessage,
+	}
+	if envelope != nil {
+		record.ProducerID = envelope.ProducerID
+		record.CorrelationID = envelope.CorrelationID
+		record.Data = envelope.Data
+		record.DataTruncated = len(envelope.Data) > port.TaskHistoryMaxDataBytes
 	}
 
 	if err := w.history.Record(historyCtx, record); err != nil {

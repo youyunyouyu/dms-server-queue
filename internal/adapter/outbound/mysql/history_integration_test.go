@@ -5,6 +5,7 @@ package mysql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -41,7 +42,12 @@ var integrationConfig config.MySQLConfig
 // integrationDB 仅用于 TestMain 执行 migration 与测试内查询断言。
 var integrationDB *sql.DB
 
+// integrationSkipReason 非空表示当前环境没有可用的 MySQL（无 Docker 且未设置 DSN），
+// 相关用例统一 Skip，避免 CI 因环境缺失 Fatal。
+var integrationSkipReason string
+
 // TestMain 默认启动一次性 MySQL 并执行 migrations；设置 DSN 环境变量时复用外部实例。
+// 两者都不可用时只记录原因并继续，让各用例自行 Skip。
 func TestMain(m *testing.M) {
 	ctx := context.Background()
 
@@ -51,7 +57,9 @@ func TestMain(m *testing.M) {
 		var err error
 		container, dsn, err = startMySQLContainer(ctx)
 		if err != nil {
-			log.Fatalf("start mysql test container（无 Docker 时可设置 %s 复用一次性 MySQL）: %v", integrationDSNEnv, err)
+			integrationSkipReason = fmt.Sprintf("mysql unavailable（设置 %s 或启动 Docker 后重试）: %v", integrationDSNEnv, err)
+			log.Printf("skip mysql history integration tests: %s", integrationSkipReason)
+			os.Exit(m.Run())
 		}
 	} else {
 		log.Printf("integration tests use external mysql")
@@ -206,6 +214,12 @@ func applyMigrations(db *sql.DB) error {
 			return fmt.Errorf("read migration %s: %w", filepath.Base(path), err)
 		}
 		if _, err := db.Exec(string(content)); err != nil {
+			// 复用外部 MySQL 时迁移可能已执行过；MySQL 1060 = Duplicate column name，视为已应用。
+			var mysqlErr *mysqldriver.MySQLError
+			if errors.As(err, &mysqlErr) && mysqlErr.Number == 1060 {
+				log.Printf("migration %s already applied, continue", filepath.Base(path))
+				continue
+			}
 			return fmt.Errorf("apply migration %s: %w", filepath.Base(path), err)
 		}
 	}
@@ -250,9 +264,18 @@ func (l *testLogger) findWarn(msg, taskID string) (map[string]any, bool) {
 	return nil, false
 }
 
+// requireMySQL 在没有可用 MySQL 时跳过用例（无 Docker 且未设置 DSN）。
+func requireMySQL(t *testing.T) {
+	t.Helper()
+	if integrationSkipReason != "" {
+		t.Skip(integrationSkipReason)
+	}
+}
+
 // newHistory 构造生产适配器并注册关闭；每个用例开始前清空历史表，避免相互污染。
 func newHistory(t *testing.T, logger port.Logger) *History {
 	t.Helper()
+	requireMySQL(t)
 	if _, err := integrationDB.Exec("DELETE FROM queue_task_history"); err != nil {
 		t.Fatalf("reset queue_task_history: %v", err)
 	}
@@ -307,14 +330,15 @@ func TestRecordSuccessWritesRow(t *testing.T) {
 		gotDurationMS  int64
 		gotMessage     sql.NullString
 		gotTruncated   int
+		gotError       sql.NullString
 	)
 	err := integrationDB.QueryRow(`
 		SELECT task_type, queue, producer_id, correlation_id, retry_count, status,
 		       started_at, completed_at, duration_ms,
-		       JSON_UNQUOTE(JSON_EXTRACT(data, '$.message')), data_truncated
+		       JSON_UNQUOTE(JSON_EXTRACT(data, '$.message')), data_truncated, error_message
 		FROM queue_task_history WHERE task_id = ?`, record.TaskID).
 		Scan(&gotTaskType, &gotQueue, &gotProducerID, &gotCorrelation, &gotRetryCount, &gotStatus,
-			&gotStartedAt, &gotCompletedAt, &gotDurationMS, &gotMessage, &gotTruncated)
+			&gotStartedAt, &gotCompletedAt, &gotDurationMS, &gotMessage, &gotTruncated, &gotError)
 	if err != nil {
 		t.Fatalf("query history row: %v", err)
 	}
@@ -340,6 +364,50 @@ func TestRecordSuccessWritesRow(t *testing.T) {
 	}
 	if gotTruncated != 0 {
 		t.Fatalf("data_truncated = %d, want 0", gotTruncated)
+	}
+	if gotError.Valid {
+		t.Fatalf("error_message = %q, want NULL for succeeded record", gotError.String)
+	}
+}
+
+// TestRecordFailedWritesErrorMessage 覆盖最终失败终态：status=failed 且 error_message 往返一致。
+func TestRecordFailedWritesErrorMessage(t *testing.T) {
+	history := newHistory(t, &testLogger{})
+	record := sampleRecord("task-failed")
+	record.Status = port.TaskHistoryStatusFailed
+	record.RetryCount = 2
+	record.ErrorMessage = "context deadline exceeded"
+
+	if err := history.Record(context.Background(), record); err != nil {
+		t.Fatalf("Record() error = %v, want nil", err)
+	}
+
+	var (
+		gotStatus     string
+		gotRetryCount int
+		gotError      sql.NullString
+		gotMessage    sql.NullString
+	)
+	err := integrationDB.QueryRow(`
+		SELECT status, retry_count, error_message, JSON_UNQUOTE(JSON_EXTRACT(data, '$.message'))
+		FROM queue_task_history WHERE task_id = ?`, record.TaskID).
+		Scan(&gotStatus, &gotRetryCount, &gotError, &gotMessage)
+	if err != nil {
+		t.Fatalf("query failed history row: %v", err)
+	}
+
+	if gotStatus != port.TaskHistoryStatusFailed {
+		t.Fatalf("status = %q, want %q", gotStatus, port.TaskHistoryStatusFailed)
+	}
+	if gotRetryCount != 2 {
+		t.Fatalf("retry_count = %d, want 2", gotRetryCount)
+	}
+	if !gotError.Valid || gotError.String != record.ErrorMessage {
+		t.Fatalf("error_message = %+v, want %q", gotError, record.ErrorMessage)
+	}
+	// data 保持原样入库（2026-11-11 用户决策），不因失败而丢弃。
+	if !gotMessage.Valid || gotMessage.String != "hello" {
+		t.Fatalf("data.message = %+v, want original payload", gotMessage)
 	}
 }
 

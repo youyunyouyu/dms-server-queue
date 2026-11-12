@@ -144,3 +144,17 @@
   **驱动连接方式**：使用 `mysql.NewConnector` + `sql.OpenDB`，不拼接 DSN 字符串；避免密码含 `@`/`/`/`?` 时解析失败，也避免连接串（含密码）出现在错误信息或日志中。
 - 理由：历史写入是旁路能力，必须与任务结果解耦；成功/失败终态只有 Worker 知道，放在适配器比包一层 Handler 更直接；独立超时避免「任务已超时取消 → 历史也写不进去」；DDL 与应用权限分离降低生产账号权限。
 - 已知局限：best-effort 不重试、不补录；Worker 在「`task completed`」与「历史写入」之间崩溃会缺失该条记录；`data` 可能含收件人/URL 等业务数据，历史表需按业务数据等级管控访问；`data` 截断只告警不改变任务结果。
+
+### D-019：最终失败终态写入、失败判定与 error_message 脱敏
+
+- 相关 ADR：`docs/adr/0002-task-history-mysql.md`
+- 摘要：epic-task-history 故事 2 在同一 Worker 终态钩子补齐 `failed` 记录 —
+  **写入位置**：`worker.handle` 内的通用 `recordTerminal`（成功与失败共用），只有该处同时拿到 `task_id`、`queue`、`retry_count`、实际 max retry 与 envelope；不记录每次重试尝试。
+  **失败判定**：永久错误（未注册类型、信封 decode/validate 失败、Handler 未注入、Handler 返回 `PermanentError`）保持 `asynq.SkipRetry` 并立即写一条 `failed`；可恢复错误仅在 `retry_count >= max_retry` 时写 `failed`，其中 `max_retry` 取 `asynq.GetMaxRetry(ctx)`（Gateway 可显式传入 `max_retry`），不可用时回退 `Definition.MaxRetry`。超时（`context.DeadlineExceeded`）按可恢复错误处理，耗尽时同样写 `failed`。
+  **信封缺失**：未注册类型与 decode 失败拿不到信封时仍写记录（`producer_id`/`correlation_id` 留空、`data` 为 NULL），保证 dead 任务可按 `task_id` 追溯。
+  **error_message**：新增 `port.TaskHistoryMaxErrorMessageBytes = 1024`；`sanitize.go` 先对 `password/passwd/token/secret/authorization/cookie/api_key` 形式的键值脱敏为 `***`（支持查询串、JSON、`Authorization: Bearer`），再按字节截断并用 `strings.ToValidUTF8` 保证 UTF-8 有效。成功记录不写 `error_message`（适配器写 NULL）。
+  **迁移**：`migrations/0002_add_queue_task_history_error_message.sql` 以 `ALTER TABLE` 追加 `VARCHAR(1024) NULL` 列，人工执行；UPSERT 列集合同步增加 `error_message`。
+  **旁路语义不变**：任何历史写入错误只 WARN，`SkipRetry`/原始 error 返回值与 Asynq 归档语义不变；写入仍使用 `context.WithoutCancel` + `mysql.write_timeout`。
+  **data 原样风险**：按 2026-11-11 用户决策，`data` 继续原样入库、不脱敏（延续 5.1），epic「不保存认证头」的偏差作为已知风险；历史表按业务敏感数据等级管控访问权限。
+- 理由：失败终态只有 Worker 知道，放在同一终态钩子避免重复实现；以 Asynq 实际 max retry 判定可避免把中间重试误判为最终失败；脱敏与截断统一放在入库前，保证端口调用方不需要重复处理。
+- 已知局限：脱敏是模式匹配，无法识别自由文本中的任意秘密；`error_message` 截断可能丢失尾部上下文；MySQL 不可用期间失败历史不补录；`data` 未脱敏意味着历史表访问权限必须严格控制。

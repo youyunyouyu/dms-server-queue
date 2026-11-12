@@ -1,6 +1,6 @@
 # Development Handoff
 
-> 最后更新：2026-11-11。依据仓库实际代码与 BMAD 票务状态更新：epic-platform-baseline、epic-gateway-delivery、epic-worker-execution、epic-first-task-types 已全部关闭（含预发 hitl）；epic-task-history 故事 1（tracer：成功终态写 MySQL）已完成自动化验证，预发 MySQL hitl 待执行。
+> 最后更新：2026-11-11。依据仓库实际代码与 BMAD 票务状态更新：epic-platform-baseline、epic-gateway-delivery、epic-worker-execution、epic-first-task-types 已全部关闭（含预发 hitl）；epic-task-history 故事 1（tracer：成功终态写 MySQL）已完成并含预发 MySQL hitl PASS；故事 2（最终失败终态写入与失败分类）已完成自动化验证，预发 MySQL hitl 待执行。
 >
 > 效率约定见 `docs/development/agent-efficiency.md`，本文件不重复。
 
@@ -280,7 +280,7 @@ epic-first-task-types（首发任务类型 email:send 与 http:post）— 2026-1
 
 ## Completed Stories（epic-task-history）
 
-### Story 1 任务历史骨架与成功终态写入（story-tracer，2026-11-11 built，hitl 待预发）
+### Story 1 任务历史骨架与成功终态写入（story-tracer，2026-11-11 done，含预发 MySQL hitl PASS）
 - ADR：新增 `docs/adr/0002-task-history-mysql.md`（旁路语义、配置单源、DDL 人工执行与最小权限、表结构、不进入 readiness）；`AGENTS.md` §3 增加数据库边界、§4 明确 MySQL 驱动只允许在 `internal/adapter/outbound/mysql`。
 - 配置：`internal/config/config.go` 新增可选 `mysql` 节（host/port/database/username/password/max_open_conns/max_idle_conns/conn_max_lifetime/write_timeout），默认 3306/10/5/1h/2s；整节缺失 → `Enabled=false` 且 Load 成功；`configs/config.example.yaml` 同步占位示例；`config_test.go` 覆盖默认值、缺失节、端口/池/时长非法。
 - 端口：`internal/application/port/task_history.go` 新增 `TaskHistoryRecord` + `TaskHistory`，含 `TaskHistoryStatusSucceeded` 与 `TaskHistoryMaxDataBytes`（64KB），纯标准库。
@@ -289,20 +289,30 @@ epic-first-task-types（首发任务类型 email:send 与 http:post）— 2026-1
 - Worker：`New` 增 `history port.TaskHistory`；成功路径在 `task completed` 后以 `context.WithoutCancel` + 2s 独立超时写入，失败只 WARN；`history=nil` 跳过。
 - 装配：`cmd/dms-queue/main.go` 在 `runWorker` 打开适配器；配置缺失输出一次 `task history disabled: mysql config missing`，打开失败只 WARN，不阻塞启动。
 - 测试：`worker_test.go` 新增成功写历史、写入失败仍成功、64KB 标记、history=nil 四类用例；`history_integration_test.go`（`//go:build integration`，Testcontainers `mysql:8.4` 或 `DMS_QUEUE_TEST_MYSQL_DSN`）覆盖字段完整、UPSERT 不增行、65536/65537 边界与 WARN。
-- hitl 未执行：无预发 MySQL 账号与 DDL 执行权限；故事保持 `built`，不标记完成。
+- hitl（2026-11-11 已执行，PASS）：在预发 MySQL `192.168.10.120:3326/wm_tool`（8.0.37）人工执行 `migrations/0001_create_queue_task_history.sql`；本地一次性 `redis:7-alpine` + 本地 worker 投递真实 `system:ping`，task_id `d605aed4-647d-48f9-a0c7-542fe892ee5e` → 表内一条 `succeeded`（字段与 `data` 原文完整），Redis pending/completed/task key 均为 0；同 task_id 两次 UPSERT 后 `COUNT(*)=1` 且为最后写入；`mysql.port` 指向不可达端口时启动只输出 `task history disabled` WARN、任务仍 `task completed`。临时配置与一次性 Redis 已删除，仓库 `configs/config.yaml` 未修改，测试库仅保留 1 条真实记录。
+
+### Story 2 最终失败终态写入与失败分类（story-untitled-plan，2026-11-11 done，含预发 MySQL hitl PASS）
+- 端口：`internal/application/port/task_history.go` 新增 `TaskHistoryStatusFailed`、`TaskHistoryMaxErrorMessageBytes=1024` 与 `TaskHistoryRecord.ErrorMessage`。
+- 迁移：新增 `migrations/0002_add_queue_task_history_error_message.sql`（`ALTER TABLE queue_task_history ADD COLUMN error_message VARCHAR(1024) NULL ... AFTER data_truncated`），人工执行；应用账号无需 DDL 权限。
+- 适配器：`internal/adapter/outbound/mysql/history.go` UPSERT 列集合增加 `error_message`（空串写 NULL），其余行为不变。
+- Worker：成功写入抽为通用 `recordTerminal`；永久错误（未注册类型、信封 decode/validate 失败、Handler 未注入、`PermanentError`）保持 `SkipRetry` 并写一条 `failed`；可恢复错误仅在 `retry_count >= asynq.GetMaxRetry`（不可用回退 `Definition.MaxRetry`）时写 `failed`，中间重试不写；信封缺失时 `producer_id`/`correlation_id` 留空。`data` 保持原样入库，历史写入失败只 WARN、不改变返回值。
+- 脱敏：新增 `internal/adapter/inbound/worker/sanitize.go` —— 对 `password/passwd/token/secret/authorization/cookie/api_key` 键值脱敏为 `***`，截断到 1024 字节并 `strings.ToValidUTF8` 保证 UTF-8 有效；纯标准库，无新增依赖。
+- 测试：`worker_test.go` 新增 5 类永久路径各一条 `failed`、中间重试不写、最终重试写、超时写、历史写失败不改语义、脱敏/截断；`worker_integration_test.go` 的 `TestMain` 增加可选 MySQL（`DMS_QUEUE_TEST_MYSQL_DSN` 或 Testcontainers `mysql:8.4`，失败则历史用例 Skip），新增永久错误 → archived + 单条 failed、MaxRetry=2 中间无记录/最终一条 `retry_count=2`、超时耗尽 failed 含 deadline、适配器关闭仍 archived + WARN 四个用例；`history_integration_test.go` 无 Docker/DSN 时 Skip 而非 Fatal，并补 failed + `error_message` 往返断言。
+- 文档：`docs/adr/0002-task-history-mysql.md` 补 `error_message`、迁移 0002 与失败语义；`docs/development/decisions.md` 新增 D-019（`data` 原样入库风险一并记录）。
+- hitl（2026-11-11 已执行，PASS）：预发 MySQL `192.168.10.120:3326/wm_tool` 执行 `migrations/0002_*.sql` 成功（`error_message VARCHAR(1024) NULL`）；本地一次性 Redis + 本地 gateway/worker（临时配置，凭据只存在于已删除的临时文件）投递真实 `email:send`（模板不存在 → PermanentError），task_id `d521dd41-b607-49e7-8fd6-ffe70e025ce2`：Worker 输出 `task failed (permanent)`、任务归档（`asynq:{default}:archived`=1），`queue_task_history` 写入单条 `status=failed`、`retry_count=0`、`error_message` 含模板错误、`data` 保留原文。临时配置与一次性 Redis 已删除，仓库未写入凭据；测试库保留该条失败记录。
 
 ## Current Story
-epic-task-history 故事 1（story-tracer：任务历史骨架与成功终态写入）已实现并完成自动化验证，状态 `built`；hitl 待有可用 MySQL 的预发环境执行。
+无进行中故事。epic-task-history 故事 2 已完成（`done`，含预发 MySQL hitl）；下一个 ready_to_start 是故事 3（历史保留 90 天与每日批量清理）。
 - epic 票面：`_bmad-output/initiative-queue-platform/tickets/epic-task-history/epic-task-history.md`
 - **当前 tickets.toml**：`_bmad-output/initiative-queue-platform/tickets/epic-task-history/tickets/tickets.toml`（故事 1–5；顶层汇总树 `_bmad-output/initiative-queue-platform/tickets/tickets.toml`）
-- 故事计划：`_bmad-output/initiative-queue-platform/tickets/epic-task-history/tickets/story-tracer-plan.md`
-- hitl 前置：运维提供 MySQL 独立库名、账号与 Secret/只读挂载路径；人工执行 `migrations/0001_create_queue_task_history.sql`；在 `configs/config.yaml` 配置 `mysql` 节后投递 `system:ping`，确认表内 `succeeded` 记录、Redis 无残留，并验证 MySQL 停机时只 WARN。
+- 故事计划：`_bmad-output/initiative-queue-platform/tickets/epic-task-history/tickets/story-untitled-plan.md`
+- 故事 3 起点：历史保留/清理策略；表结构由 0001 + 0002 组成，预发库两列均已就绪。
 
 ## Current Status
-epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delivery 故事 2.1–2.9 全部 done（2.9 预发 hitl 于 2026-11-10 执行，PASS=64）。epic-worker-execution 故事 3.1–3.5 全部 done（3.5 预发 hitl PASS=29）。epic-first-task-types 故事 4.1–4.5 全部 done，4.5 预发等价 hitl PASS=32（真实 SMTP + 共享预发 Redis）。epic-task-history 故事 1 已 `built`（自动化验证全绿，hitl 待预发 MySQL）。
+epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delivery 故事 2.1–2.9 全部 done（2.9 预发 hitl 于 2026-11-10 执行，PASS=64）。epic-worker-execution 故事 3.1–3.5 全部 done（3.5 预发 hitl PASS=29）。epic-first-task-types 故事 4.1–4.5 全部 done，4.5 预发等价 hitl PASS=32（真实 SMTP + 共享预发 Redis）。epic-task-history 故事 1、2 已 `done`（均含预发 MySQL hitl）；故事 3–5 待开发。
 
 ## Pending Tasks
-- epic-task-history 故事 1 的 hitl 待执行：需运维提供 MySQL 独立库名、账号与 Secret/只读挂载路径，人工执行 `migrations/0001_create_queue_task_history.sql`，在 `configs/config.yaml` 配置 `mysql` 后投递 `system:ping` 验证 `succeeded` 记录、Redis 无残留与 MySQL 停机只 WARN。
+- 下一个故事：epic-task-history 故事 3（历史保留 90 天与每日批量清理），表结构以 0001 + 0002 为准（预发库已就绪）。
 - 无其他阻塞项。可选后续：① 为 `email:send` / `http:post` 补真实 Redis 集成测试，覆盖 `dmsq:biz:` 幂等键写入与重复跳过（当前仅单元测试 + mock）；② epic-first-task-types retrospective；③ 如需登录 Asynqmon，凭据由 `scripts/gen-monitor-auth.ps1` 生成，本次验收临时凭据在 `%TEMP%\dmsq-asynqmon-login.txt`（用户 monitor）。
 - `configs/config.yaml` 已配置 `email`（阿里云 SMTP，465 + `ssl: true`）与 `http_outbound`；模板链路：仓库 `templates/email/welcome.html` → Compose 只读挂载 worker `/app/templates`。
 - 验收主栈已 `docker compose stop`，重新验收前先 `docker compose up -d --build --wait`。
@@ -314,7 +324,7 @@ epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delive
 - 版本固定：asynqmon 0.7.2、nginx-unprivileged 1.27.3-alpine；Asynqmon 不提供 username 环境变量（ADR 0001）
 - 本地验证只用一次性 Redis（`docker run --rm -p 6379:6379 redis:7`），不连接共享或生产 Redis
 - 集成测试默认由 Testcontainers 自启一次性 `redis:7-alpine`；CI 或无 Docker 环境可设置 `DMS_QUEUE_TEST_REDIS_ADDR` 指向一次性 Redis（不设密码、独立实例）
-- MySQL 仅用于任务历史旁路：`database/sql` 与 `go-sql-driver/mysql` 只允许在 `internal/adapter/outbound/mysql`；MySQL 不进入 `/readyz`，历史写入失败只 WARN；表结构由 `migrations/` 人工执行，应用账号只需读写权限（ADR 0002 / D-018）
+- MySQL 仅用于任务历史旁路：`database/sql` 与 `go-sql-driver/mysql` 只允许在 `internal/adapter/outbound/mysql`（集成测试仅做断言）；MySQL 不进入 `/readyz`，历史写入失败只 WARN；表结构由 `migrations/0001` + `0002` 人工执行，应用账号只需读写权限（ADR 0002 / D-018 / D-019）
 - 任务历史集成测试默认由 Testcontainers 自启一次性 `mysql:8.4`；无 Docker 环境可设置 `DMS_QUEUE_TEST_MYSQL_DSN` 复用一次性 MySQL（该库需可执行 `migrations/*.sql`）
 
 ## Verification Status
@@ -344,7 +354,9 @@ epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delive
 - 4.5 hitl（2026-11-10，本机 Docker Desktop + 共享预发 Redis `192.168.10.120:6001` db5 + 真实阿里云 SMTP，生产镜像 `DMS_QUEUE_IMAGE_TAG=dev`）：`scripts/verify-email-http` **PASS=32 FAIL=0 SKIP=0**、退出码 0；email:send 真实投递成功（465 隐式 TLS），http:post 被 SSRF 拦截并归档到 `asynq:{default}:archived`（Asynqmon 归档接口可见同 task_id）；日志脱敏 0 命中；临时 producer 已移除、旧 Key 返回 401；证据 `verify-email-http-local-final.log`。
 - SMTP 465 隐式 TLS（2026-11-10 实测）：直连适配器发送与经 Gateway→Worker 全链路发送均成功（收件人 `service02@mail.autovendpro.com`）；`MinVersion TLS 1.2` + 证书主机名校验通过。
 - 未验证/未建：真实预发主机上的完整部署编排（本次在本机 Docker Desktop 执行 compose 栈并连接共享预发 Redis）
-- epic-task-history 故事 1（2026-11-11 本地验证，Go 1.27.3 + Docker Desktop 29.7.2）：`gofmt -l .` 无输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全绿；`go test -count=1 ./...` 全绿；MySQL 集成测试（Testcontainers `mysql:8.4`）3 例 PASS —— 成功字段完整、同 task_id UPSERT 单行、65536 保留/65537 置 NULL + WARN；Worker 集成测试回归 PASS（28.8s）；**hitl（预发 MySQL + 真实 `system:ping`）未执行**，故事保持 `built`。
+- epic-task-history 故事 1（2026-11-11 本地 + 预发 MySQL 验证）：`gofmt -l .` 无输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全绿；`go test -count=1 ./...` 全绿；MySQL 集成测试（Testcontainers `mysql:8.4`）3 例 PASS；Worker 集成回归 PASS（23.1s）。**预发 MySQL hitl PASS**：`192.168.10.120:3326/wm_tool`（8.0.37）建表后投递 `system:ping`，`queue_task_history` 出现一条 `succeeded`（task_id `d605aed4-647d-48f9-a0c7-542fe892ee5e`，字段与 `data` 原文完整），Redis pending/completed/task key 均为 0；同 task_id 两次 UPSERT 后 `COUNT(*)=1`；`mysql.port` 不可达时仅 `task history disabled` WARN，任务仍 `task completed`。测试库保留该 1 条真实记录；临时配置/一次性 Redis 已清理。
+- epic-task-history 故事 2（2026-11-11 本地 + 预发 MySQL 验证）：`gofmt -l .` 无输出；`go vet ./...`、`go vet -tags integration ./...`、`go build ./...` 全绿；`go test -count=1 ./...` 全绿；MySQL 历史适配器集成（Testcontainers `mysql:8.4`，含 0002 迁移）4 例 PASS（96s）；Worker 集成（Testcontainers `redis:7-alpine` + `mysql:8.4`）全部 PASS（125.7s）。**预发 MySQL hitl PASS**：执行 `0002` 后投递真实 `email:send`（模板不存在 → PermanentError），task_id `d521dd41-b607-49e7-8fd6-ffe70e025ce2` → `queue_task_history` 单条 `status=failed`、`retry_count=0`、`error_message` 完整、`data` 原文保留，任务归档（`archived`=1）；临时配置/一次性 Redis 已清理，仓库无凭据。
+- 故事 2 无 Docker 跳过分支：本机 Testcontainers 忽略 `DOCKER_HOST` 覆盖，未能实测「无 Docker 时 Skip」路径；代码在容器启动失败时仅记录 skipReason 并由 `requireMySQL`/`newIntegrationHistory` 调用 `t.Skip`，逻辑已通过编译与代码审查。
 
 ## Known Issues / Deferred
 - 日志暂缺 `env`/`version` 字段（1.1 review 已裁定 rejected：当前无多环境部署，需要时再补）
@@ -357,13 +369,15 @@ epic-platform-baseline 已关闭（九张 plan 均 done）。epic-gateway-delive
 - `task.SSRFCheck` 使用 `net.LookupIP`（默认 resolver、默认 context），无法按单次请求设置解析超时
 - `deployments/docker/nginx/htpasswd` 曾被 Docker 在文件缺失时建成空目录，导致 asynqmon 启动校验失败与 WSL 侧 I/O 错误；本次已删除空目录并用 `httpd:2.4-alpine htpasswd -nbB` 生成真实文件。若复现：先删除该目录，再运行 `scripts/gen-monitor-auth.ps1`（交互式设置密码）
 - 集成测试（`-tags integration`）使用固定幂等键且不清空外部 Redis：多包并行或复用未清空的 Redis 会误报（如 `pending delta = 0`）。约束：用一次性 Redis，先 `FLUSHALL`，并以 `-p 1` 串行运行
-- 任务历史为 best-effort：MySQL 不可用期间不写历史且不补录；Worker 在 `task completed` 与历史写入之间崩溃会缺失该条记录；`data` 可能含收件人/URL 等业务数据，历史表需按业务数据等级管控访问（D-018）
+- 任务历史为 best-effort：MySQL 不可用期间不写历史且不补录；Worker 在 `task completed` 与历史写入之间崩溃会缺失该条记录；`data` 可能含收件人/URL 等业务数据，历史表需按业务数据等级管控访问（D-018 / D-019）
+- 失败原因 `error_message` 的脱敏是「敏感键名 + 分隔符」模式匹配，无法识别自由文本中的任意秘密；`data` 按用户决策原样入库不脱敏，历史表访问权限必须严格控制（D-019）
+- `internal/adapter/inbound/worker/worker_integration_test.go`（仅 `integration` 构建标签）为断言 MySQL 终态直接使用 `database/sql` + 驱动，属测试专用；生产代码仍只在 `internal/adapter/outbound/mysql` 使用数据库组件
 - 本机 PowerShell 的 `go` 曾不在 PATH；2026-11-11 复核已恢复（`go version go1.27.3 windows/amd64`），可直接运行 `gofmt`/`go vet`/`go test`
 - `go vet ./...` / `go build ./...` 在 WSL 挂载路径下会因 `deployments/docker/nginx/htpasswd` 触发 ReadDir 错误（Docker 建目录的连带问题），容器内改用显式 `./cmd/... ./internal/...`
 
 ## Next Action
-epic-task-history 故事 1 已 `built`，下一步：
-1. 预发 hitl：执行 `migrations/0001_create_queue_task_history.sql`，在 `configs/config.yaml` 配置 `mysql`，投递 `system:ping` 后核对 `queue_task_history` 的 `succeeded` 记录、Redis 无残留，并验证 MySQL 停机时任务仍成功且只 WARN。
-2. hitl 通过后进入故事 2（最终失败终态写入与失败分类），复用 Worker 同一终态写入位置。
-3. 如需回归既有能力：`docker compose up -d --build --wait` 后运行 `scripts/verify-worker` / `scripts/verify-gateway`。
-4. 本机 Go 1.27.3 已可用（`go version` 正常）；若 PATH 再次失效，继续使用 `golang:1.27.3` 容器验证。
+epic-task-history 故事 2 已完成（`done`，含预发 MySQL hitl）。下一步：
+1. 开发故事 3（历史保留 90 天与每日批量清理）：新增保留窗口/间隔/批量配置，Worker 内每日按批 DELETE，清理幂等可多副本；表结构以 0001 + 0002 为准。
+2. 预发 MySQL `wm_tool` 已具备 0001 + 0002 结构，hitl 时连接信息只在临时配置中注入，不写入仓库。
+3. 如需回归既有能力：先恢复 `docker-compose.yml` 的 gateway/worker 服务（见 deferred-work），再运行 `scripts/verify-worker` / `scripts/verify-gateway`。
+4. 本机 Go 1.27.3 可用；若 PATH 再次失效，继续使用 `golang:1.27.3` 容器验证。

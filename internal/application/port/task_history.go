@@ -8,14 +8,21 @@ import (
 const (
 	// TaskHistoryStatusSucceeded 是任务成功终态的历史状态值。
 	TaskHistoryStatusSucceeded = "succeeded"
+	// TaskHistoryStatusFailed 是任务最终失败终态的历史状态值。
+	// 只在永久错误或重试耗尽时写入，中间重试不产生记录。
+	TaskHistoryStatusFailed = "failed"
 	// TaskHistoryMaxDataBytes 是历史记录中业务载荷 data 的单条上限（64KB）。
 	// 超过上限时适配器将 data 置 NULL 并标记 DataTruncated，不改变任务结果。
 	TaskHistoryMaxDataBytes = 64 * 1024
+	// TaskHistoryMaxErrorMessageBytes 是最终失败原因的单条上限（1024 字节）。
+	// 写入前由调用方截断并保证 UTF-8 有效，避免超长错误撑爆字段。
+	TaskHistoryMaxErrorMessageBytes = 1024
 )
 
 // TaskHistoryRecord 是一次任务终态的历史记录。
 // 字段属于跨服务可查询的稳定结构：task_id 唯一，重复写入以最后一次终态覆盖。
 // Data 保存业务载荷 JSON 原文，不包含认证头、API Key、SMTP 密码或 DSN。
+// ErrorMessage 只在 failed 终态填写，写入前已由调用方截断并脱敏。
 type TaskHistoryRecord struct {
 	TaskID        string
 	TaskType      string
@@ -29,6 +36,7 @@ type TaskHistoryRecord struct {
 	Data          []byte
 	DataTruncated bool
 	Status        string
+	ErrorMessage  string
 }
 
 // TaskHistory 是任务历史写入端口，由基础设施适配器实现。
