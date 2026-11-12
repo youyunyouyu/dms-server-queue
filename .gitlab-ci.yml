@@ -8,6 +8,8 @@ variables:
   GOTOOLCHAIN: local
   GOMODCACHE: $CI_PROJECT_DIR/.go/pkg/mod
   GOCACHE: $CI_PROJECT_DIR/.go/build-cache
+   # Go 模块代理
+  GOPROXY: "https://goproxy.cn|https://proxy.golang.org|direct"
 
 cache:
   key: "$CI_COMMIT_REF_SLUG"
@@ -37,6 +39,8 @@ build:
       command: ["--tls=false"]
 
   script:
+    - go version
+    - go env GOPROXY
     - docker build --build-arg VERSION=$CI_COMMIT_SHA -t dms-server-queue:$CI_COMMIT_SHA .
   rules:
     - if: '$CI_COMMIT_BRANCH == "master"'
