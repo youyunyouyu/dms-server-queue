@@ -158,3 +158,32 @@
   **data 原样风险**：按 2026-11-11 用户决策，`data` 继续原样入库、不脱敏（延续 5.1），epic「不保存认证头」的偏差作为已知风险；历史表按业务敏感数据等级管控访问权限。
 - 理由：失败终态只有 Worker 知道，放在同一终态钩子避免重复实现；以 Asynq 实际 max retry 判定可避免把中间重试误判为最终失败；脱敏与截断统一放在入库前，保证端口调用方不需要重复处理。
 - 已知局限：脱敏是模式匹配，无法识别自由文本中的任意秘密；`error_message` 截断可能丢失尾部上下文；MySQL 不可用期间失败历史不补录；`data` 未脱敏意味着历史表访问权限必须严格控制。
+
+## 2026-11-12
+
+### D-020：历史保留 90 天与每日批量清理
+
+- 相关 ADR：`docs/adr/0002-task-history-mysql.md`
+- 摘要：epic-task-history 故事 3 建立历史保留与清理闭环 —
+  **归属**：调度与批量策略属于业务编排，放在 Application 用例 `CleanupTaskHistory`；端口只新增 `port.TaskHistoryMaintenance.DeleteExpired(ctx, before, batchSize)`，MySQL 适配器只实现「删除早于 cutoff 的一批」；goroutine 生命周期与等待退出放在 Composition Root（`cmd/dms-queue`）。
+  **删除条件与索引**：固定 `completed_at < now - retention`，使用 `idx_queue_task_history_completed_at`；SQL 为 `DELETE ... WHERE completed_at < ? ORDER BY completed_at LIMIT ?`，每批一条短语句自动提交，不开跨批长事务、不做全表锁。
+  **默认值与校验**：`mysql.retention=2160h`（90 天）、`cleanup_interval=24h`、`cleanup_batch_size=1000`；三者必须为正数，非法值启动失败；沿用 `mysql_fileConfig` + `parseMySQLDuration` 的配置模式。
+  **调度**：Worker 启动即清理一次，之后按 ticker 周期执行；每批前检查 ctx 取消，`worker.Run` 返回后 `runWorker` 先 `stop()` 取消清理、`wg.Wait()` 等待 goroutine 退出，再关闭历史适配器。
+  **失败语义**：任一 DELETE 失败只输出 WARN（含 batch_size、已删除数、retention 与错误摘要），结束本轮并在下一周期重试；不退出 Worker、不影响任务执行与历史写入。
+  **多副本安全**：删除是幂等操作，两个 Worker 并行清理不报错；已删除行对另一方表现为 0 行，合计删除数等于过期行数，无重复副作用。
+  **权限变化**：应用账号在既有 `SELECT/INSERT/UPDATE` 之外需要 `DELETE` 权限（仅限 `queue_task_history`），仍不需要 DDL 权限。
+- 理由：批量删除避免一次性长事务锁表与主从延迟；端口最小化让应用核心不感知 MySQL；清理只作为旁路维护，失败不能影响任务主链路。
+- 已知局限：清理粒度只有「按时间」，无法按 producer/queue 选择性保留；无归档与回填；多副本同时启动会重复执行首轮清理（幂等但产生额外扫描）。
+
+### D-021：任务历史验收脚本的证据边界、临时写库与故障演练
+
+- 相关计划：`_bmad-output/initiative-queue-platform/tickets/epic-task-history/tickets/story-scripts-verify-task-history-plan.md`
+- 摘要：epic-task-history 故事 5 新增 `scripts/verify-task-history`，用发布后镜像在预发栈上产出可复核的运行态证据 —
+  **证据边界**：脚本只覆盖「运行态可机器判定」的部分（成功/永久失败终态行、同 `task_id` UPSERT 不增行、MySQL 不可达仅告警、启动清理可见、日志脱敏）；字段级边界、错误分类与清理批量循环仍以单元/集成测试为事实来源，脚本不重复实现业务断言。
+  **MySQL 访问**：复用 `verify-email-http` 的一次性容器模式，使用 `mysql:8.4` 客户端镜像执行 `SELECT` 与必要的临时 `INSERT/DELETE`；不要求验收机安装 MySQL 客户端。密码只从 `configs/config.yaml` 读取，经 `MYSQL_PWD` 环境变量传入容器，不进入 argv、日志或脚本输出。
+  **临时写库**：只允许 `hitl-<RUN_ID>*` 前缀的临时行，用于同 `task_id` 两次 UPSERT 与过期清理验证；脚本用 `trap`（EXIT/INT/TERM）删除全部临时行，异常中断后仍应保持共享表干净。脚本不修改 5.1–5.4 的业务写入语义。
+  **MySQL 不可达演练**：不停止共享 MySQL、不修改仓库配置；复制一份只改 `mysql.host/port` 到不可达端口的临时配置，通过 `docker compose -f docker-compose.yml -f <临时 override> run` 启动一次性 worker，投递 `system:ping` 后断言 WARN `task history disabled` 与任务 `task completed`（真实库是否无记录只作 info，不作为证据）；演练先停止本机 `queue-worker`，结束后无论成败都恢复并等待 healthy。
+  **Redis 边界**：脚本自身不写、不清空共享 Redis，只读 `pending/retry/archived` 与 `asynq:{queue}:t:<task_id>`；验收任务执行过程产生的业务幂等键属于正常任务副作用，不视为脚本写操作。
+  **脱敏检查**：对 gateway/worker/asynqmon/asynqmon-proxy 与一次性 worker 日志全量检查 API Key、MySQL 密码、DSN 形式（`mysql://`/`@tcp(`/`?parseTime`）及任务 `data` marker；任一命中即 FAIL。
+- 理由：MySQL 不可达与清理可见性无法用纯 Go 集成测试在真实发布镜像上取证；一次性容器与临时配置能提供同等证据强度，同时避免要求验收机安装客户端、避免停共享依赖。
+- 已知局限：脚本要求 Docker 与 Compose v2，且在 Windows 上需在 WSL/Linux bash 执行（临时配置挂载与路径转换约束与既有验收脚本一致）；MySQL 不可达演练会短暂停止本机 worker，若环境存在多个 worker 副本，投递可能被其他副本消费；临时配置只改写 host/port，不会验证其他 MySQL 配置项。

@@ -20,13 +20,21 @@
    - 日志只包含 `task_id`、`task_type`、`queue` 与错误摘要，不输出 DSN、密码或 `data`。
 4. **MySQL 不进入 readiness**：`/readyz` 仍只检查 Redis；MySQL 启动时不可达只输出一次 WARN 并禁用历史写入，Worker 正常启动与消费。
 5. **配置遵循 ADR 0001**：`configs/config.yaml` 为唯一来源，新增可选 `mysql` 节；整节缺失即禁用历史并输出一次 WARN；敏感值只通过不入库的 YAML 或 Secret 只读挂载注入，不实现环境变量覆盖，也不提交到 Git。
-6. **DDL 与应用权限分离**：表结构只由仓库内 `migrations/0001_create_queue_task_history.sql` 与 `migrations/0002_add_queue_task_history_error_message.sql` 提供，由运维人工执行；应用账号只需该表的 `SELECT`/`INSERT`/`UPDATE` 权限，不需要 `CREATE`/`ALTER`/`DROP`。不引入 ORM 与自动迁移框架。
+6. **DDL 与应用权限分离**：表结构只由仓库内 `migrations/0001_create_queue_task_history.sql` 与 `migrations/0002_add_queue_task_history_error_message.sql` 提供，由运维人工执行；应用账号只需该表的 `SELECT`/`INSERT`/`UPDATE`/`DELETE` 权限（`DELETE` 用于过期清理），不需要 `CREATE`/`ALTER`/`DROP`。不引入 ORM 与自动迁移框架。
 7. **`task_id` 唯一 + UPSERT**：历史表以 `task_id` 为唯一键，重复写入用 `INSERT ... ON DUPLICATE KEY UPDATE` 覆盖为最后一次终态，重复消费不产生重复行。
 8. **`data` 原样存 JSON，单条上限 64KB**：超过 65536 字节时 `data` 置 `NULL`、`data_truncated = 1` 并输出 WARN；不因载荷过大改变任务结果。
 9. **最终失败判定与原因**：
    - 永久错误（未注册类型、信封非法、Handler 未注入、`PermanentError`）立即写 `failed`；可恢复错误仅在 Asynq 不再重试（`retry_count >= asynq.GetMaxRetry`，不可用时回退注册表 `MaxRetry`，含超时耗尽）时写 `failed`。
    - `error_message` 入库前截断到 1024 字节并保证 UTF-8 有效，对 `password/passwd/token/secret/authorization/cookie/api_key` 形式的键值脱敏为 `***`。
    - 中间重试不产生历史行；成功记录不写 `error_message`（`NULL`）。
+10. **保留 90 天与每日批量清理**：
+   - 保留窗口 `mysql.retention` 默认 `2160h`（90 天）；删除条件固定为 `completed_at < now - retention`，使用现有 `idx_queue_task_history_completed_at`。
+   - 清理编排在 Application 用例（`CleanupTaskHistory`），端口只暴露 `TaskHistoryMaintenance.DeleteExpired(ctx, before, batchSize)`；MySQL 适配器（`internal/adapter/outbound/mysql`）只负责 `DELETE ... ORDER BY completed_at LIMIT ?`，Worker 入站适配器不执行 SQL。
+   - 每批一条短 DELETE（自动提交），命中满批继续下一批，不足一批或 ctx 取消即结束；不开跨批长事务、不做全表锁。
+   - 调度：Worker 启动即清理一次，之后按 `mysql.cleanup_interval`（默认 24h）周期执行；随进程 ctx 取消退出，`runWorker` 在返回前等待清理 goroutine 结束。
+   - 失败语义：任何一批失败只输出 WARN 并结束本轮，下一周期重试；进程关闭导致的 ctx 取消记录为 INFO `cancelled`，不误报为 WARN；不退出 Worker、不影响任务执行与历史写入。
+   - 多副本安全：多个 Worker 并行清理不报错；已删除行对另一方表现为 0 行，不产生重复副作用。
+   - 清理只针对 `queue_task_history`，不触碰 Redis/Asynq 的 pending/retry/dead 保留策略。
 
 ## 表结构
 
@@ -73,9 +81,12 @@ mysql:
   max_idle_conns: 5
   conn_max_lifetime: 1h
   write_timeout: 2s
+  retention: 2160h
+  cleanup_interval: 24h
+  cleanup_batch_size: 1000
 ```
 
-默认值：`port=3306`、`max_open_conns=10`、`max_idle_conns=5`、`conn_max_lifetime=1h`、`write_timeout=2s`。`host`/`database`/`username` 必填；端口、池大小、时长非法时启动失败。`configs/config.example.yaml` 只放占位值。
+默认值：`port=3306`、`max_open_conns=10`、`max_idle_conns=5`、`conn_max_lifetime=1h`、`write_timeout=2s`、`retention=2160h`（90 天）、`cleanup_interval=24h`、`cleanup_batch_size=1000`。`host`/`database`/`username` 必填；端口、池大小、时长与批量大小非法时启动失败（保留窗口、清理间隔、批量大小必须大于 0）。`configs/config.example.yaml` 只放占位值。
 
 ## 依赖评估（go-sql-driver/mysql）
 
@@ -98,6 +109,7 @@ Removal or replacement plan: 若未来引入统一数据访问层，需先提出
 正面：
 
 - 成功与最终失败都有可长期查询的 `task_id` 维度记录，不再依赖 Redis 的短暂状态。
+- 历史表按 90 天保留并按批清理，长期运行不会无限膨胀；单批短语句避免长事务锁表，多副本并行清理安全。
 - 历史写入与任务结果彻底解耦，MySQL 故障不会把成功任务拖成失败，也不会改变失败任务的 dead/返回语义。
 - DDL 人工执行 + 最小权限，降低误改表结构与权限过大的风险。
 

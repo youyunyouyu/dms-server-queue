@@ -108,26 +108,34 @@ const (
 // MySQLConfig 描述任务历史旁路库（queue_task_history）的连接与连接池配置。
 // Enabled 为 false 表示配置文件中没有 mysql 节：历史写入禁用，进程仍正常启动。
 // Password 属于敏感值，只从 configs/config.yaml 或 Secret 只读挂载读取，禁止进入日志。
+// Retention/CleanupInterval/CleanupBatchSize 控制历史保留窗口与每日批量清理策略。
 type MySQLConfig struct {
-	Enabled         bool
-	Host            string
-	Port            int
-	Database        string
-	Username        string
-	Password        string
-	MaxOpenConns    int
-	MaxIdleConns    int
-	ConnMaxLifetime time.Duration
-	WriteTimeout    time.Duration
+	Enabled          bool
+	Host             string
+	Port             int
+	Database         string
+	Username         string
+	Password         string
+	MaxOpenConns     int
+	MaxIdleConns     int
+	ConnMaxLifetime  time.Duration
+	WriteTimeout     time.Duration
+	Retention        time.Duration
+	CleanupInterval  time.Duration
+	CleanupBatchSize int
 }
 
-// 任务历史库默认值：端口 3306、连接池 10/5、连接寿命 1h、单次写入超时 2s。
+// 任务历史库默认值：端口 3306、连接池 10/5、连接寿命 1h、单次写入超时 2s；
+// 历史保留 90 天（2160h）、每 24h 清理一次、单批最多 1000 行。
 const (
-	defaultMySQLPort            = 3306
-	defaultMySQLMaxOpenConns    = 10
-	defaultMySQLMaxIdleConns    = 5
-	defaultMySQLConnMaxLifetime = time.Hour
-	defaultMySQLWriteTimeout    = 2 * time.Second
+	defaultMySQLPort             = 3306
+	defaultMySQLMaxOpenConns     = 10
+	defaultMySQLMaxIdleConns     = 5
+	defaultMySQLConnMaxLifetime  = time.Hour
+	defaultMySQLWriteTimeout     = 2 * time.Second
+	defaultMySQLRetention        = 90 * 24 * time.Hour
+	defaultMySQLCleanupInterval  = 24 * time.Hour
+	defaultMySQLCleanupBatchSize = 1000
 )
 
 // mysqlFileConfig 对应 configs/config.yaml 的 mysql 节。
@@ -142,6 +150,10 @@ type mysqlFileConfig struct {
 	MaxIdleConns    int    `yaml:"max_idle_conns"`
 	ConnMaxLifetime string `yaml:"conn_max_lifetime"`
 	WriteTimeout    string `yaml:"write_timeout"`
+	Retention       string `yaml:"retention"`
+	CleanupInterval string `yaml:"cleanup_interval"`
+	// CleanupBatchSize 用指针承载：nil 表示未配置（取默认 1000），显式 0/负数属于非法配置。
+	CleanupBatchSize *int `yaml:"cleanup_batch_size"`
 }
 
 // fileConfig 与 configs/config.yaml 的结构一一对应，只负责承载原始值。
@@ -684,17 +696,38 @@ func parseMySQLConfig(raw *mysqlFileConfig) (MySQLConfig, error) {
 		return MySQLConfig{}, err
 	}
 
+	retention, err := parseMySQLDuration(raw.Retention, defaultMySQLRetention, "mysql.retention")
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+
+	cleanupInterval, err := parseMySQLDuration(raw.CleanupInterval, defaultMySQLCleanupInterval, "mysql.cleanup_interval")
+	if err != nil {
+		return MySQLConfig{}, err
+	}
+
+	cleanupBatchSize := defaultMySQLCleanupBatchSize
+	if raw.CleanupBatchSize != nil {
+		cleanupBatchSize = *raw.CleanupBatchSize
+	}
+	if cleanupBatchSize < 1 {
+		return MySQLConfig{}, fmt.Errorf("mysql.cleanup_batch_size must be >= 1, got %d", cleanupBatchSize)
+	}
+
 	return MySQLConfig{
-		Enabled:         true,
-		Host:            host,
-		Port:            port,
-		Database:        database,
-		Username:        username,
-		Password:        raw.Password, // 敏感值，原样传递，日志层负责脱敏
-		MaxOpenConns:    maxOpenConns,
-		MaxIdleConns:    maxIdleConns,
-		ConnMaxLifetime: connMaxLifetime,
-		WriteTimeout:    writeTimeout,
+		Enabled:          true,
+		Host:             host,
+		Port:             port,
+		Database:         database,
+		Username:         username,
+		Password:         raw.Password, // 敏感值，原样传递，日志层负责脱敏
+		MaxOpenConns:     maxOpenConns,
+		MaxIdleConns:     maxIdleConns,
+		ConnMaxLifetime:  connMaxLifetime,
+		WriteTimeout:     writeTimeout,
+		Retention:        retention,
+		CleanupInterval:  cleanupInterval,
+		CleanupBatchSize: cleanupBatchSize,
 	}, nil
 }
 

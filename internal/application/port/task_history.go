@@ -46,3 +46,13 @@ type TaskHistory interface {
 	// 返回 error 只表示历史写入失败，调用方必须降级为 WARN 而不影响任务结果。
 	Record(ctx context.Context, record TaskHistoryRecord) error
 }
+
+// TaskHistoryMaintenance 是任务历史维护端口，只暴露「删除早于 cutoff 的一批记录」这一最小能力。
+// 保留窗口、清理周期与批量循环属于 Application 用例的编排职责，端口不感知调度策略。
+// 实现必须使用短语句（单批自动提交），不得开启跨批长事务或锁表。
+type TaskHistoryMaintenance interface {
+	// DeleteExpired 删除 completed_at 早于 before 的记录，单次最多 batchSize 行。
+	// 返回本次实际删除的行数；batchSize <= 0 视为调用方错误并返回 error。
+	// 多副本并行清理时已删除行对另一方表现为 0 行，不产生重复副作用。
+	DeleteExpired(ctx context.Context, before time.Time, batchSize int) (int, error)
+}

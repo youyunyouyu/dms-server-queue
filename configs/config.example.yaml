@@ -89,8 +89,9 @@ http_outbound:
 # MySQL 不进入 /readyz，也不作为 Worker 启动或消费的前置条件。
 # password 属于敏感值：只通过不入库的 configs/config.yaml 或 Secret 只读挂载注入，不要提交真实值。
 # 建表脚本见 migrations/0001_create_queue_task_history.sql，由运维人工执行；
-# 应用账号只需 queue_task_history 的 SELECT/INSERT/UPDATE 权限，不需要 DDL 权限。
-# 默认值：port=3306、max_open_conns=10、max_idle_conns=5、conn_max_lifetime=1h、write_timeout=2s。
+# 应用账号只需 queue_task_history 的 SELECT/INSERT/UPDATE/DELETE 权限，不需要 DDL 权限。
+# 默认值：port=3306、max_open_conns=10、max_idle_conns=5、conn_max_lifetime=1h、write_timeout=2s、
+#         retention=2160h（90 天）、cleanup_interval=24h、cleanup_batch_size=1000。
 mysql:
   host: mysql.example.internal
   port: 3306
@@ -101,3 +102,9 @@ mysql:
   max_idle_conns: 5
   conn_max_lifetime: 1h
   write_timeout: 2s
+  # 历史保留窗口：completed_at 早于 now-retention 的记录会被清理；默认 2160h（90 天）。
+  retention: 2160h
+  # 清理周期：Worker 启动即清理一次，之后每隔该间隔再清理一次；默认 24h。
+  cleanup_interval: 24h
+  # 单批删除行数：每批一条短 DELETE（autocommit），命中满批则继续下一批；默认 1000。
+  cleanup_batch_size: 1000

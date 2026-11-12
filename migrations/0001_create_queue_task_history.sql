@@ -1,5 +1,5 @@
 -- 任务历史表：每次任务终态一行，供按 task_id 追溯成功/最终失败。
--- 由运维人工执行，应用账号只需本表的 SELECT/INSERT/UPDATE 权限，不需要 DDL 权限。
+-- 由运维人工执行，应用账号只需本表的 SELECT/INSERT/UPDATE/DELETE 权限，不需要 DDL 权限。
 -- 设计说明见 docs/adr/0002-task-history-mysql.md。
 
 CREATE TABLE IF NOT EXISTS queue_task_history (

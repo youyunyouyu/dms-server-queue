@@ -1,0 +1,897 @@
+#!/usr/bin/env bash
+# verify-task-history — epic-task-history 端到端验收套件（故事 5）。
+#
+# 用法（在预发/验收主机的仓库根目录执行）：
+#   DMS_QUEUE_GATEWAY_API_KEY=<producer-api-key> \
+#     DMS_QUEUE_GATEWAY_PRODUCER_ID=<producer-id> \
+#     bash scripts/verify-task-history
+#
+# 可选变量：
+#   DMS_QUEUE_GATEWAY_PRODUCER_ID        仅一个 active producer 时可省略，脚本自动取
+#   DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 投递到 Worker 处理完成的延迟上限，默认 10
+#   DMS_QUEUE_ACCEPTANCE_EMAIL_TO        email:send 的收件人，默认 acceptance@example.com
+#   DMS_QUEUE_ACCEPTANCE_NO_BUILD        设为 1 时使用 `docker compose up -d --wait`（不重建镜像），
+#                                        用于生产发布后按已发布镜像复验；默认会 `--build`。
+#
+# 覆盖 epic-task-history 故事 5 的机器可判定部分：
+#   0. 前置检查（compose、配置文件、mysql 节、API Key、Redis/MySQL 连接信息）
+#   1. 栈健康（queue-gateway / queue-worker healthy、/healthz、/readyz、MySQL SELECT 1）
+#   2. 成功历史 — system:ping 在 MySQL 写入一条 succeeded，且 Redis 无该任务 payload key
+#   3. 永久失败历史 — 模板不存在的 email:send 写入一条 failed 并进入 archived
+#   4. 同 task_id 两次 UPSERT — 表内仍一行且为最后写入，结束时删除临时行
+#   5. MySQL 不可达 — 一次性 worker 只输出 task history disabled WARN，任务仍 task completed
+#   6. 90 天清理可见 — 预置过期行与当前行，重启 worker 后过期行删除、当前行保留
+#   7. 日志脱敏 — API Key / MySQL 密码 / DSN / data marker 0 命中
+#   汇总 — FAIL_COUNT > 0 时退出码非零
+#
+# 安全约束：
+#   - API Key 只通过环境变量传入，不打印。
+#   - MySQL 密码只从 configs/config.yaml 读取，经 MYSQL_PWD 传给一次性 mysql:8.4 客户端容器，不打印。
+#   - 不执行 docker compose down；不清空/不写入共享 Redis；Redis 只读 pending/retry/archived 与任务 key。
+#   - 临时写库只允许本脚本创建的 hitl-<RUN_ID>* 前缀行，trap 在退出前删除。
+#   - MySQL 不可达演练只停止/恢复本机 queue-worker，不触碰共享 Redis 与 MySQL 数据。
+#
+# 兼容 bash 3.2+，不依赖 jq；需要 docker（compose v2）、awk/grep/sed/date。
+# Windows 上建议在 WSL/Linux bash 执行（一次性容器挂载系统临时目录与仓库路径）。
+
+set -euo pipefail
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR/.."
+
+PASS_COUNT=0
+FAIL_COUNT=0
+SKIP_COUNT=0
+RUN_ID=$(date +%Y%m%d-%H%M%S)
+
+# 数据脱敏标记：写入任务 payload（ping.message 与 email.vars），但不得出现在容器日志中。
+ACCEPTANCE_MARKER="task-history-data-$RUN_ID"
+
+# 本脚本创建的临时资源；cleanup 中全部回收。
+# 临时文件放在系统临时目录而不是仓库内，避免含密码的配置副本落在工作树。
+HITL_PREFIX="hitl-$RUN_ID"
+TMP_DIR="${TMPDIR:-/tmp}/verify-task-history-$RUN_ID"
+TEMP_CONFIG="$TMP_DIR/config.yaml"
+OVERRIDE_FILE="$TMP_DIR/override.yml"
+ONE_OFF_CONTAINER="dms-verify-task-history-$RUN_ID"
+ONE_OFF_LOG="$TMP_DIR/worker.log"
+WORKER_STOPPED=0
+MYSQL_READY=0
+CLEANUP_DONE=0
+
+pass() { PASS_COUNT=$((PASS_COUNT + 1)); printf '[PASS] %s\n' "$1"; }
+fail() { FAIL_COUNT=$((FAIL_COUNT + 1)); printf '[FAIL] %s\n' "$1"; }
+skip() { SKIP_COUNT=$((SKIP_COUNT + 1)); printf '[SKIP] %s\n' "$1"; }
+info() { printf '[INFO] %s\n' "$1"; }
+section() { printf '\n==== %s ====\n' "$1"; }
+
+# strip_quotes 去掉 YAML 标量两侧的引号。
+strip_quotes() {
+	printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+
+# json_field 从紧凑 JSON 体提取字符串字段；字段不存在时返回空且不触发 set -e。
+json_field() {
+	printf '%s' "$2" | grep -o "\"$1\":\"[^\"]*\"" 2>/dev/null | head -n1 | cut -d'"' -f4 || true
+}
+
+# redis_cmd 通过一次性 redis-cli 容器只读访问共享 Redis。
+redis_cmd() {
+	docker run --rm --add-host host.docker.internal:host-gateway redis:7-alpine \
+		redis-cli --no-auth-warning \
+		${CFG_REDIS_USERNAME:+--user "$CFG_REDIS_USERNAME"} \
+		${CFG_REDIS_PASSWORD:+-a "$CFG_REDIS_PASSWORD"} \
+		-h "$REDIS_HOST" -p "$REDIS_PORT" -n "$CFG_REDIS_DB" "$@" 2>/dev/null
+}
+
+# mysql_cmd 通过一次性 mysql:8.4 客户端容器执行 SQL。
+# 密码经 MYSQL_PWD 传入（-e MYSQL_PWD 从 docker CLI 环境转发，值不出现在命令行参数中）。
+mysql_cmd() {
+	MYSQL_PWD="$CFG_MYSQL_PASSWORD" docker run --rm \
+		--add-host host.docker.internal:host-gateway \
+		-e MYSQL_PWD \
+		mysql:8.4 mysql \
+		--protocol=TCP --connect-timeout=5 \
+		-h "$MYSQL_HOST" -P "$CFG_MYSQL_PORT" \
+		-u "$CFG_MYSQL_USERNAME" -D "$CFG_MYSQL_DB" \
+		-N -B -e "$1" 2>/dev/null
+}
+
+# mysql_query 执行查询并返回制表符分隔的结果；失败时输出空串，由调用方判空。
+mysql_query() {
+	mysql_cmd "$1" || true
+}
+
+# mysql_exec 执行写语句；返回 mysql 客户端退出码，失败时不输出。
+mysql_exec() {
+	mysql_cmd "$1" >/dev/null
+}
+
+# gateway_post 在 gateway 容器内用 busybox nc 发送原始 HTTP 请求。
+# 通过全局变量 POST_STATUS / POST_RESULT_BODY 返回结果，避免 $(...) 子 shell 丢失 set -e 语义。
+# 参数：$1 = 请求 JSON 体。
+gateway_post() {
+	local body="$1"
+	local raw
+	raw=$(
+		docker compose exec -T \
+			-e PROBE_AUTH="$API_KEY" \
+			-e PROBE_PRODUCER="$PRODUCER_ID" \
+			-e PROBE_BODY="$body" \
+			-e PROBE_PORT="$GW_PORT" \
+			queue-gateway sh -s <<'PROBE_EOF'
+req=/tmp/acceptance.req
+raw=/tmp/acceptance.raw
+fifo=/tmp/acceptance.fifo
+rm -f "$raw" "$fifo" /tmp/acceptance.err
+: > "$req"
+printf 'POST /v1/tasks HTTP/1.1\r\n' >> "$req"
+printf 'Host: 127.0.0.1:%s\r\n' "$PROBE_PORT" >> "$req"
+printf 'Content-Type: application/json\r\n' >> "$req"
+body_len=$(printf '%s' "$PROBE_BODY" | wc -c | tr -d ' ')
+printf 'Content-Length: %s\r\n' "$body_len" >> "$req"
+printf 'Connection: close\r\n' >> "$req"
+printf 'Authorization: Bearer %s\r\n' "$PROBE_AUTH" >> "$req"
+printf 'X-Producer-Id: %s\r\n' "$PROBE_PRODUCER" >> "$req"
+printf '\r\n' >> "$req"
+printf '%s' "$PROBE_BODY" >> "$req"
+
+mkfifo "$fifo"
+(nc -w 10 127.0.0.1 "$PROBE_PORT" < "$fifo" > "$raw" 2>/tmp/acceptance.err) &
+nc_pid=$!
+exec 9> "$fifo"
+cat "$req" >&9 2>/dev/null || true
+i=0
+while [ "$i" -lt 100 ]; do
+	if [ -s "$raw" ] && tail -c 4 "$raw" 2>/dev/null | grep -q '}'; then
+		break
+	fi
+	i=$((i + 1))
+	sleep 0.05
+done
+exec 9>&-
+wait "$nc_pid" 2>/dev/null || true
+rm -f "$fifo"
+tr -d '\r' < "$raw" > /tmp/acceptance.norm 2>/dev/null || true
+
+status=$(head -n1 /tmp/acceptance.norm 2>/dev/null | awk '{print $2; exit}')
+printf '__STATUS__%s\n' "${status:-000}"
+printf '__BODY_BEGIN__\n'
+awk 'body { print } /^$/ { body = 1 }' /tmp/acceptance.norm
+printf '\n__BODY_END__\n'
+PROBE_EOF
+	) || true
+
+	POST_STATUS=$(printf '%s\n' "$raw" | sed -n 's/^__STATUS__//p' | head -n1)
+	POST_RESULT_BODY=$(printf '%s\n' "$raw" | sed -n '/^__BODY_BEGIN__$/,/^__BODY_END__$/p' | sed '1d;$d')
+}
+
+# wait_worker_log <grep 正则> <超时秒> —— 轮询 worker 日志，匹配到即回显该行。
+wait_worker_log() {
+	local pattern="$1"
+	local limit="$2"
+	local deadline=$((SECONDS + limit))
+	local line=""
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		line=$(docker compose logs --no-color queue-worker 2>/dev/null | grep -E "$pattern" | tail -n1 || true)
+		if [ -n "$line" ]; then
+			printf '%s' "$line"
+			return 0
+		fi
+		sleep 1
+	done
+	return 0
+}
+
+# wait_log_line <文件> <固定字符串> <超时秒> —— 轮询文件日志，出现指定字符串即成功。
+wait_log_line() {
+	local file="$1"
+	local needle="$2"
+	local limit="$3"
+	local deadline=$((SECONDS + limit))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		if [ -f "$file" ] && grep -Fq "$needle" "$file" 2>/dev/null; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# wait_log_fields <文件> <字段串 1> <字段串 2> <超时秒> —— 同一行同时包含两个字段时成功。
+wait_log_fields() {
+	local file="$1"
+	local first="$2"
+	local second="$3"
+	local limit="$4"
+	local deadline=$((SECONDS + limit))
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		if [ -f "$file" ] && grep -F "$first" "$file" 2>/dev/null | grep -Fq "$second"; then
+			return 0
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+# wait_mysql_count <SQL> <期望值> <超时秒> —— 轮询单值查询直到等于期望值。
+wait_mysql_count() {
+	local sql="$1"
+	local expected="$2"
+	local limit="$3"
+	local deadline=$((SECONDS + limit))
+	local value=""
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		value=$(mysql_query "$sql")
+		value=$(printf '%s' "$value" | tr -d '[:space:]')
+		if [ "$value" = "$expected" ]; then
+			printf '%s' "$value"
+			return 0
+		fi
+		sleep 1
+	done
+	printf '%s' "$value"
+	return 1
+}
+
+# duration_to_seconds 把 Go duration（仅 h/m/s 组合）转成秒；无法解析时返回非零。
+# 例如 2160h → 7776000、1h30m → 5400。Go 的 time.ParseDuration 不支持 d 单位，这里也不支持。
+duration_to_seconds() {
+	local raw="$1"
+	local rest total num unit
+	case "$raw" in
+		'' | *[!0-9hms]*) return 1 ;;
+	esac
+	rest="$raw"
+	total=0
+	while [ -n "$rest" ]; do
+		num=${rest%%[hms]*}
+		unit=${rest#"$num"}
+		unit=${unit%"${unit#?}"}
+		case "$num" in
+			'' | *[!0-9]*) return 1 ;;
+		esac
+		case "$unit" in
+			h) total=$((total + num * 3600)) ;;
+			m) total=$((total + num * 60)) ;;
+			s) total=$((total + num)) ;;
+			*) return 1 ;;
+		esac
+		rest=${rest#"$num$unit"}
+	done
+	printf '%s' "$total"
+}
+
+# cleanup 在脚本退出前回收临时行、一次性容器、临时文件，并恢复被停止的 worker。
+cleanup() {
+	local exit_code="${1:-$?}"
+	if [ "$CLEANUP_DONE" -eq 1 ]; then
+		return
+	fi
+	CLEANUP_DONE=1
+
+	if [ "$MYSQL_READY" -eq 1 ]; then
+		mysql_exec "DELETE FROM queue_task_history WHERE task_id LIKE '${HITL_PREFIX}%'" || true
+	fi
+
+	docker rm -f "$ONE_OFF_CONTAINER" >/dev/null 2>&1 || true
+
+	# 无论前面成功与否，都要恢复被演练停掉的 worker。
+	if [ "$WORKER_STOPPED" -eq 1 ]; then
+		docker compose start queue-worker >/dev/null 2>&1 || true
+		docker compose up -d --wait queue-worker >/dev/null 2>&1 || true
+	fi
+
+	# 一次性 worker 日志是 MySQL 不可达演练的证据；删除临时目录前复制到当前目录留存。
+	if [ -s "$ONE_OFF_LOG" ]; then
+		oneoff_evidence="$PWD/verify-task-history-$RUN_ID-oneoff.log"
+		if cp "$ONE_OFF_LOG" "$oneoff_evidence" 2>/dev/null; then
+			info "一次性 worker 日志已保存：$oneoff_evidence"
+		fi
+	fi
+
+	rm -rf "$TMP_DIR"
+
+	exit "$exit_code"
+}
+
+trap 'cleanup $?' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
+
+# ---------------------------------------------------------------- 0. 前置检查
+section "0. 前置检查"
+
+missing=0
+for cmd in docker awk grep sed date; do
+	if ! command -v "$cmd" >/dev/null 2>&1; then
+		fail "缺少必需命令：$cmd"
+		missing=1
+	fi
+done
+if [ "$missing" -eq 0 ]; then
+	pass "必需命令可用（docker/awk/grep/sed/date）"
+fi
+
+if docker compose version >/dev/null 2>&1; then
+	pass "docker compose v2 可用"
+else
+	fail "docker compose v2 不可用"
+	exit 1
+fi
+
+if [ -f .env ]; then
+	pass ".env 存在"
+else
+	fail ".env 缺失（请按 .env.example 准备部署变量）"
+fi
+
+if [ -f configs/config.yaml ]; then
+	pass "configs/config.yaml 存在"
+else
+	fail "configs/config.yaml 缺失（请按 configs/config.example.yaml 准备）"
+fi
+
+if [ ! -f .env ] || [ ! -f configs/config.yaml ]; then
+	printf '\n前置条件不满足，终止验收。\n'
+	exit 1
+fi
+
+# 读取 .env 供脚本自身使用；已存在的 shell 环境变量优先（与 Compose 取值顺序一致）。
+# 值两侧的单/双引号必须去掉，否则含引号的值会覆盖 Compose 从 .env 解析出的正确值。
+while IFS='=' read -r k v || [ -n "$k" ]; do
+	case "$k" in '' | '#'*) continue ;; esac
+	v=${v%$'\r'}
+	v=$(strip_quotes "$v")
+	if [ -z "${!k:-}" ]; then
+		export "$k=$v"
+	fi
+done <.env
+
+# mysql 节是任务历史验收的硬性前提；整节缺失时直接失败并给出补齐示例。
+if ! awk '/^mysql:/{found=1} END{exit !found}' configs/config.yaml; then
+	fail "configs/config.yaml 缺少 mysql 节（任务历史验收需要真实 MySQL）"
+	printf '\n请在 configs/config.yaml 追加（值按实际环境替换，密码不要提交到 Git）：\n'
+	printf 'mysql:\n'
+	printf '  host: mysql.example.internal\n'
+	printf '  port: 3306\n'
+	printf '  database: dms_queue\n'
+	printf '  username: dms_queue\n'
+	printf '  password: change-me\n'
+	printf '  retention: 2160h\n'
+	printf '  cleanup_interval: 24h\n'
+	printf '  cleanup_batch_size: 1000\n'
+	printf '\n前置条件不满足，终止验收。\n'
+	exit 1
+fi
+pass "configs/config.yaml 含 mysql 节"
+
+LATENCY_LIMIT=${DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS:-10}
+case "$LATENCY_LIMIT" in
+	'' | *[!0-9]*)
+		fail "DMS_QUEUE_ACCEPTANCE_LATENCY_SECONDS 必须是非负整数，当前：$LATENCY_LIMIT"
+		exit 1
+		;;
+esac
+
+# 读取网关 / Worker / Redis / MySQL 配置。
+GW_LISTEN=$(strip_quotes "$(awk '/^gateway:/{g=1} g && /^  listen_addr:/{sub(/^  listen_addr: */,""); print; exit}' configs/config.yaml)")
+GW_PORT=${GW_LISTEN##*:}
+GW_PORT=${GW_PORT:-8080}
+
+DEFAULT_QUEUE=$(awk '/^worker:/{w=1} w && /^  default_queue:/{sub(/^  default_queue: */,""); print; exit}' configs/config.yaml)
+DEFAULT_QUEUE=$(strip_quotes "$DEFAULT_QUEUE")
+DEFAULT_QUEUE=${DEFAULT_QUEUE:-default}
+
+CFG_REDIS_ADDR=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  addr:/{sub(/^  addr: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_USERNAME=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  username:/{sub(/^  username: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_PASSWORD=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_DB=$(strip_quotes "$(awk '/^redis:/{r=1} r && /^  db:/{sub(/^  db: */,""); print; exit}' configs/config.yaml)")
+CFG_REDIS_DB=${CFG_REDIS_DB:-5}
+
+REDIS_HOST=${CFG_REDIS_ADDR%:*}
+REDIS_PORT=${CFG_REDIS_ADDR##*:}
+case "$REDIS_HOST" in
+	127.0.0.1 | localhost) REDIS_HOST=host.docker.internal ;;
+esac
+
+CFG_MYSQL_HOST=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  host:/{sub(/^  host: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_PORT=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  port:/{sub(/^  port: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_PORT=${CFG_MYSQL_PORT:-3306}
+CFG_MYSQL_DB=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  database:/{sub(/^  database: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_USERNAME=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  username:/{sub(/^  username: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_PASSWORD=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  password:/{sub(/^  password: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_RETENTION=$(strip_quotes "$(awk '/^mysql:/{m=1} m && /^  retention:/{sub(/^  retention: */,""); print; exit}' configs/config.yaml)")
+CFG_MYSQL_RETENTION=${CFG_MYSQL_RETENTION:-2160h}
+
+mysql_missing=0
+for pair in "host=$CFG_MYSQL_HOST" "database=$CFG_MYSQL_DB" "username=$CFG_MYSQL_USERNAME"; do
+	key=${pair%%=*}
+	value=${pair#*=}
+	if [ -z "$value" ]; then
+		fail "configs/config.yaml 缺少 mysql.$key"
+		mysql_missing=1
+	fi
+done
+if [ "$mysql_missing" -eq 1 ]; then
+	printf '\nMySQL 配置不完整，终止验收。\n'
+	exit 1
+fi
+pass "mysql 配置完整（host=$CFG_MYSQL_HOST port=$CFG_MYSQL_PORT db=$CFG_MYSQL_DB）"
+
+# MySQL 客户端容器不在 Compose 网络内：127.0.0.1/localhost 映射到宿主机。
+MYSQL_HOST=$CFG_MYSQL_HOST
+case "$MYSQL_HOST" in
+	127.0.0.1 | localhost) MYSQL_HOST=host.docker.internal ;;
+esac
+
+API_KEY=${DMS_QUEUE_GATEWAY_API_KEY:-}
+if [ -z "$API_KEY" ]; then
+	fail "未设置 DMS_QUEUE_GATEWAY_API_KEY（API Key 只通过环境变量传入）"
+	printf '\n缺少 Producer API Key，终止验收。用法示例：\n'
+	printf '  DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-task-history\n'
+	exit 1
+fi
+
+# 读取 active producer；环境变量未指定时，仅在唯一 active producer 的情况下自动选择。
+ACTIVE_PRODUCER_IDS=$(awk '
+	/^gateway:/ { gw = 1 }
+	gw && /^[[:space:]]*auth:/ { au = 1 }
+	au && /^[[:space:]]*producers:/ { pr = 1 }
+	pr && /^[[:space:]]*-[[:space:]]*id:/ { id = $3 }
+	pr && /^[[:space:]]*active:/ { if ($2 == "true" && id != "") print id }
+' configs/config.yaml)
+
+PRODUCER_ID=${DMS_QUEUE_GATEWAY_PRODUCER_ID:-}
+if [ -z "$PRODUCER_ID" ]; then
+	active_count=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -c '[^[:space:]]' || true)
+	active_count=${active_count:-0}
+	if [ "$active_count" -eq 1 ]; then
+		PRODUCER_ID=$(printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep '[^[:space:]]' | head -n1)
+		info "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，自动使用唯一 active producer：$PRODUCER_ID"
+	else
+		fail "未设置 DMS_QUEUE_GATEWAY_PRODUCER_ID，且配置中 active producer 数量为 $active_count"
+		exit 1
+	fi
+fi
+
+if [ -n "$ACTIVE_PRODUCER_IDS" ] && ! printf '%s\n' "$ACTIVE_PRODUCER_IDS" | grep -qx "$PRODUCER_ID"; then
+	fail "producer_id=$PRODUCER_ID 不在配置的 active producer 列表中"
+	exit 1
+fi
+
+info "gateway 端口：$GW_PORT；worker 默认队列：$DEFAULT_QUEUE；Redis：$CFG_REDIS_ADDR db=$CFG_REDIS_DB"
+info "MySQL：$CFG_MYSQL_HOST:$CFG_MYSQL_PORT/$CFG_MYSQL_DB；retention：$CFG_MYSQL_RETENTION；延迟上限：${LATENCY_LIMIT}s"
+info "Producer ID：$PRODUCER_ID；Run ID：$RUN_ID"
+
+# --------------------------------------------------- 1. 栈健康、Redis 与 MySQL 就绪
+section "1. 栈健康、Redis 与 MySQL 就绪"
+
+# 默认构建镜像；生产发布后复验应设置 DMS_QUEUE_ACCEPTANCE_NO_BUILD=1，
+# 以已发布镜像启动栈，避免把本地重建结果误当成发布产物。
+COMPOSE_UP_ARGS="up -d --build --wait"
+if [ "${DMS_QUEUE_ACCEPTANCE_NO_BUILD:-0}" = "1" ]; then
+	COMPOSE_UP_ARGS="up -d --wait"
+fi
+if docker compose $COMPOSE_UP_ARGS; then
+	pass "docker compose $COMPOSE_UP_ARGS 完成"
+else
+	fail "docker compose $COMPOSE_UP_ARGS 失败：容器未能进入 healthy"
+	printf '\n启动失败，终止验收。\n'
+	exit 1
+fi
+
+ps_out=$(docker compose ps --format '{{.Service}} {{.State}} {{.Status}}')
+for svc in queue-gateway queue-worker; do
+	line=$(printf '%s\n' "$ps_out" | grep "^$svc " || true)
+	if printf '%s' "$line" | grep -q 'running' && printf '%s' "$line" | grep -q '(healthy)'; then
+		pass "$svc running + healthy"
+	else
+		fail "$svc 未达到 healthy：${line:-未找到容器}"
+	fi
+done
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/healthz" 2>/dev/null; then
+	pass "/healthz 返回 200（进程存活）"
+else
+	fail "/healthz 未返回 200"
+fi
+
+if docker compose exec -T queue-gateway sh -c "wget -q -O /dev/null http://127.0.0.1:$GW_PORT/readyz" 2>/dev/null; then
+	pass "/readyz 返回 200（Redis 可达）"
+else
+	fail "/readyz 未返回 200"
+	printf '\nRedis 未就绪，终止验收。\n'
+	exit 1
+fi
+
+redis_ok=0
+if redis_cmd PING 2>/dev/null | grep -q 'PONG'; then
+	redis_ok=1
+	pass "redis-cli 可连接配置 Redis（只读检查）"
+else
+	skip "redis-cli 无法连接 $CFG_REDIS_ADDR，跳过 Redis 侧只读证据"
+fi
+
+mysql_ping=$(mysql_query 'SELECT 1')
+if [ "$mysql_ping" = "1" ]; then
+	MYSQL_READY=1
+	pass "MySQL SELECT 1 成功"
+else
+	fail "MySQL 不可达或凭据错误：$CFG_MYSQL_HOST:$CFG_MYSQL_PORT/$CFG_MYSQL_DB"
+	printf '\nMySQL 未就绪，终止验收（请核对 mysql 节与账号权限）。\n'
+	exit 1
+fi
+
+if [ "$(mysql_query "SHOW TABLES LIKE 'queue_task_history'")" = "queue_task_history" ]; then
+	pass "queue_task_history 表存在"
+else
+	fail "queue_task_history 表不存在（请先人工执行 migrations/0001 与 0002）"
+	exit 1
+fi
+
+if [ "$(mysql_query "SHOW COLUMNS FROM queue_task_history LIKE 'error_message'" | awk '{print $1; exit}')" = "error_message" ]; then
+	pass "queue_task_history.error_message 列存在"
+else
+	fail "queue_task_history 缺少 error_message 列（请先人工执行 migrations/0002）"
+	exit 1
+fi
+
+# ------------------------------------------------------- 2. 成功历史（system:ping）
+section "2. 成功历史 — system:ping"
+
+SUCCESS_CORR_ID="task-history-success-$RUN_ID"
+SUCCESS_BODY="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"$ACCEPTANCE_MARKER\"},\"correlation_id\":\"$SUCCESS_CORR_ID\"}"
+gateway_post "$SUCCESS_BODY"
+
+if [ "$POST_STATUS" = "202" ]; then
+	pass "system:ping 投递返回 202"
+else
+	fail "system:ping 投递：期望 HTTP 202，实际 ${POST_STATUS:-000}（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+success_task_id=$(json_field task_id "$POST_RESULT_BODY")
+success_queue=$(json_field queue "$POST_RESULT_BODY")
+success_queue=${success_queue:-$DEFAULT_QUEUE}
+if [ -n "$success_task_id" ]; then
+	pass "system:ping 202 响应含 task_id=$success_task_id"
+else
+	fail "system:ping 202 响应缺少 task_id（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+if [ -n "$success_task_id" ]; then
+	success_line=$(wait_worker_log "\"task_id\":\"$success_task_id\"" "$((LATENCY_LIMIT + 30))")
+	if [ -n "$success_line" ]; then
+		pass "Worker 已处理 system:ping（task_id=$success_task_id）"
+		if printf '%s' "$success_line" | grep -q '"msg":"task completed"'; then
+			pass "system:ping Worker 日志为 task completed"
+		else
+			fail "system:ping 未成功完成：$(printf '%s' "$success_line" | head -c 200)"
+		fi
+	else
+		fail "未在 $((LATENCY_LIMIT + 30))s 内找到 system:ping 的 Worker 日志（task_id=$success_task_id）"
+	fi
+
+	# 历史写入发生在 task completed 日志之后，轮询最多 30s。
+	success_sql="SELECT COUNT(*) FROM queue_task_history WHERE task_id='$success_task_id' AND status='succeeded' AND task_type='system:ping' AND queue='$success_queue' AND producer_id='$PRODUCER_ID' AND correlation_id='$SUCCESS_CORR_ID' AND retry_count=0 AND error_message IS NULL AND data IS NOT NULL AND data_truncated=0"
+	if wait_mysql_count "$success_sql" "1" 30 >/dev/null; then
+		pass "MySQL 写入一条 succeeded，task_type/queue/producer/correlation/data 字段齐全"
+	else
+		actual=$(mysql_query "SELECT CONCAT_WS('|', status, task_type, queue, producer_id, correlation_id, retry_count, IF(error_message IS NULL,'null','set'), IF(data IS NULL,'null','set'), data_truncated) FROM queue_task_history WHERE task_id='$success_task_id'")
+		fail "MySQL 未找到符合预期的 succeeded 记录（实际：${actual:-无记录}）"
+	fi
+
+	if [ "$redis_ok" -eq 1 ]; then
+		# 只有 redis-cli 明确返回 0 才 PASS；命令失败或空输出说明取证不成立，不能当作「无残留」。
+		exists_rc=0
+		exists_out=$(redis_cmd EXISTS "asynq:{$success_queue}:t:$success_task_id" 2>/dev/null) || exists_rc=$?
+		case "$exists_out" in
+			0) pass "Redis 无成功任务的 payload key（asynq:{$success_queue}:t:$success_task_id=0）" ;;
+			1) fail "成功任务仍在 Redis 保留 payload key：asynq:{$success_queue}:t:$success_task_id" ;;
+			*) skip "Redis EXISTS 未返回明确结果（rc=$exists_rc，output=${exists_out:-空}），跳过成功任务残留断言" ;;
+		esac
+	else
+		skip "跳过 Redis 成功任务残留检查（redis-cli 不可连）"
+	fi
+fi
+
+# --------------------------------------------------- 3. 永久失败历史（email:send）
+section "3. 永久失败历史 — email:send 模板不存在"
+
+EMAIL_TO=${DMS_QUEUE_ACCEPTANCE_EMAIL_TO:-acceptance@example.com}
+FAIL_BIZ_ID="task-history-fail-$RUN_ID"
+FAIL_CORR_ID="task-history-fail-$RUN_ID"
+FAIL_TEMPLATE_ID="missing-task-history-$RUN_ID"
+FAIL_BODY="{\"task_type\":\"email:send\",\"data\":{\"business_id\":\"$FAIL_BIZ_ID\",\"to\":[\"$EMAIL_TO\"],\"template_id\":\"$FAIL_TEMPLATE_ID\",\"vars\":{\"marker\":\"$ACCEPTANCE_MARKER\"}},\"correlation_id\":\"$FAIL_CORR_ID\"}"
+gateway_post "$FAIL_BODY"
+
+if [ "$POST_STATUS" = "202" ]; then
+	pass "email:send 投递返回 202"
+else
+	fail "email:send 投递：期望 HTTP 202，实际 ${POST_STATUS:-000}（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+fail_task_id=$(json_field task_id "$POST_RESULT_BODY")
+fail_queue=$(json_field queue "$POST_RESULT_BODY")
+fail_queue=${fail_queue:-$DEFAULT_QUEUE}
+if [ -n "$fail_task_id" ]; then
+	pass "email:send 202 响应含 task_id=$fail_task_id"
+else
+	fail "email:send 202 响应缺少 task_id（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+fi
+
+if [ -n "$fail_task_id" ]; then
+	fail_line=$(wait_worker_log "\"task_id\":\"$fail_task_id\"" "$((LATENCY_LIMIT + 30))")
+	if [ -n "$fail_line" ]; then
+		if printf '%s' "$fail_line" | grep -q '"msg":"task failed (permanent)"'; then
+			pass "email:send 模板缺失被分类为永久错误（task failed (permanent)）"
+		else
+			fail "email:send 未按永久错误失败：$(printf '%s' "$fail_line" | head -c 200)"
+		fi
+		if printf '%s' "$fail_line" | grep -qi 'template'; then
+			pass "email:send 永久失败原因包含模板错误"
+		else
+			fail "email:send 永久失败原因未体现模板错误：$(printf '%s' "$fail_line" | head -c 250)"
+		fi
+	else
+		fail "未在 $((LATENCY_LIMIT + 30))s 内找到 email:send 的 Worker 日志（task_id=$fail_task_id）"
+	fi
+
+	fail_sql="SELECT COUNT(*) FROM queue_task_history WHERE task_id='$fail_task_id' AND status='failed' AND task_type='email:send' AND queue='$fail_queue' AND producer_id='$PRODUCER_ID' AND correlation_id='$FAIL_CORR_ID' AND retry_count=0 AND error_message IS NOT NULL AND error_message LIKE '%template%' AND data IS NOT NULL"
+	if wait_mysql_count "$fail_sql" "1" 30 >/dev/null; then
+		pass "MySQL 写入一条 failed，error_message 含模板错误，data 保留"
+	else
+		actual=$(mysql_query "SELECT CONCAT_WS('|', status, task_type, retry_count, IF(error_message IS NULL,'null','set'), LEFT(IFNULL(error_message,''),120)) FROM queue_task_history WHERE task_id='$fail_task_id'")
+		fail "MySQL 未找到符合预期的 failed 记录（实际：${actual:-无记录}）"
+	fi
+
+	if [ "$redis_ok" -eq 1 ]; then
+		archived_found=0
+		i=0
+		while [ "$i" -lt 30 ]; do
+			# 先取回完整结果再匹配，避免 redis-cli 在 pipefail 下因 SIGPIPE(141) 误报未找到。
+			archived_ids=$(redis_cmd ZRANGE "asynq:{$fail_queue}:archived" 0 -1 2>/dev/null || true)
+			if printf '%s\n' "$archived_ids" | grep -qx "$fail_task_id"; then
+				archived_found=1
+				break
+			fi
+			i=$((i + 1))
+			sleep 1
+		done
+		if [ "$archived_found" -eq 1 ]; then
+			pass "永久失败的 email:send 已进入 archived（task_id=$fail_task_id）"
+		else
+			fail "archived 队列未找到永久失败的 email:send（task_id=$fail_task_id）"
+		fi
+	else
+		skip "跳过 archived 检查（redis-cli 不可连）"
+	fi
+fi
+
+# ----------------------------------------------- 4. 同 task_id 两次 UPSERT 不增行
+section "4. 同 task_id 两次 UPSERT 不增行（临时行）"
+
+UPSERT_TASK_ID="${HITL_PREFIX}-upsert"
+UPSERT_SQL_ONE="INSERT INTO queue_task_history (task_id, task_type, queue, producer_id, correlation_id, retry_count, status, started_at, completed_at, duration_ms, data, data_truncated, error_message) VALUES ('$UPSERT_TASK_ID', 'system:ping', '$DEFAULT_QUEUE', 'verify-task-history', '$RUN_ID', 0, 'succeeded', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), 0, JSON_OBJECT('probe', 'hitl-upsert-first'), 0, NULL)"
+UPSERT_SQL_TWO="INSERT INTO queue_task_history (task_id, task_type, queue, producer_id, correlation_id, retry_count, status, started_at, completed_at, duration_ms, data, data_truncated, error_message) VALUES ('$UPSERT_TASK_ID', 'system:ping', '$DEFAULT_QUEUE', 'verify-task-history', '$RUN_ID', 1, 'failed', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), 0, JSON_OBJECT('probe', 'hitl-upsert-second'), 0, 'hitl-upsert-second') ON DUPLICATE KEY UPDATE retry_count=1, status='failed', completed_at=UTC_TIMESTAMP(3), data=JSON_OBJECT('probe', 'hitl-upsert-second'), error_message='hitl-upsert-second'"
+
+if mysql_exec "$UPSERT_SQL_ONE" && mysql_exec "$UPSERT_SQL_TWO"; then
+	pass "临时行两次 UPSERT 写入成功（task_id=$UPSERT_TASK_ID）"
+else
+	fail "临时行 UPSERT 写入失败（task_id=$UPSERT_TASK_ID）"
+fi
+
+upsert_count=$(mysql_query "SELECT COUNT(*) FROM queue_task_history WHERE task_id='$UPSERT_TASK_ID'" | tr -d '[:space:]')
+if [ "$upsert_count" = "1" ]; then
+	pass "同 task_id UPSERT 后仍只有一行（COUNT=1）"
+else
+	fail "同 task_id UPSERT 后行数异常：${upsert_count:-查询失败}"
+fi
+
+upsert_state=$(mysql_query "SELECT CONCAT_WS('|', status, retry_count, IFNULL(error_message,'')) FROM queue_task_history WHERE task_id='$UPSERT_TASK_ID'")
+if [ "$upsert_state" = "failed|1|hitl-upsert-second" ]; then
+	pass "表内字段为最后一次写入（status=failed, retry_count=1, error_message=hitl-upsert-second）"
+else
+	fail "表内不是最后一次写入（实际：${upsert_state:-无记录}）"
+fi
+
+if mysql_exec "DELETE FROM queue_task_history WHERE task_id='$UPSERT_TASK_ID'"; then
+	deleted_count=$(mysql_query "SELECT COUNT(*) FROM queue_task_history WHERE task_id='$UPSERT_TASK_ID'" | tr -d '[:space:]')
+	if [ "$deleted_count" = "0" ]; then
+		pass "临时行已删除（task_id=$UPSERT_TASK_ID）"
+	else
+		fail "临时行删除后仍存在（task_id=$UPSERT_TASK_ID）"
+	fi
+else
+	fail "临时行删除失败（task_id=$UPSERT_TASK_ID）"
+fi
+
+# ------------------------------------------- 5. MySQL 不可达告警（一次性 worker）
+section "5. MySQL 不可达告警（一次性 worker）"
+
+# 生成只改 mysql.host/port 的临时配置；其余字段沿用真实配置，不写入仓库。
+# 临时目录需对容器内非 root 用户可读，因此目录 755、配置 644。
+mkdir -p "$TMP_DIR"
+chmod 755 "$TMP_DIR" 2>/dev/null || true
+awk '
+/^[^[:space:]#]/ { in_mysql = ($0 ~ /^mysql:/) }
+in_mysql && /^  host:/ { print "  host: 127.0.0.1"; next }
+in_mysql && /^  port:/ { print "  port: 63979"; next }
+{ print }
+' configs/config.yaml >"$TEMP_CONFIG"
+chmod 644 "$TEMP_CONFIG" 2>/dev/null || true
+
+cat >"$OVERRIDE_FILE" <<EOF
+services:
+  queue-worker:
+    volumes:
+      - "$TEMP_CONFIG:/app/configs/config.yaml:ro"
+      - "$PWD/templates:/app/templates:ro"
+EOF
+
+: >"$ONE_OFF_LOG"
+if docker compose stop queue-worker >/dev/null 2>&1; then
+	WORKER_STOPPED=1
+	docker compose -f docker-compose.yml -f "$OVERRIDE_FILE" run --rm --no-deps -T \
+		--name "$ONE_OFF_CONTAINER" queue-worker worker >"$ONE_OFF_LOG" 2>&1 &
+	ONE_OFF_PID=$!
+
+	if wait_log_line "$ONE_OFF_LOG" '"msg":"task history disabled"' 60; then
+		pass "一次性 worker 启动输出 task history disabled WARN（MySQL 不可达）"
+
+		PING_CORR_ID="task-history-unreachable-$RUN_ID"
+		PING_BODY="{\"task_type\":\"system:ping\",\"data\":{\"message\":\"$ACCEPTANCE_MARKER\"},\"correlation_id\":\"$PING_CORR_ID\"}"
+		gateway_post "$PING_BODY"
+		unreachable_task_id=$(json_field task_id "$POST_RESULT_BODY")
+		if [ "$POST_STATUS" = "202" ] && [ -n "$unreachable_task_id" ]; then
+			pass "MySQL 不可达时 system:ping 仍可投递（202, task_id=$unreachable_task_id）"
+			if wait_log_fields "$ONE_OFF_LOG" "\"task_id\":\"$unreachable_task_id\"" '"msg":"task completed"' 60; then
+				pass "MySQL 不可达时任务仍 task completed"
+			else
+				fail "MySQL 不可达时未在 60s 内看到 task completed（task_id=$unreachable_task_id）"
+			fi
+			# 一次性 worker 指向不可达 MySQL，查询的是真实库；真实库无记录是预期现象，
+			# 不能作为「历史写入已禁用」的证据（真正的证据是启动 WARN 与 task completed）。
+			unreachable_count=$(mysql_query "SELECT COUNT(*) FROM queue_task_history WHERE task_id='$unreachable_task_id'" | tr -d '[:space:]')
+			info "一次性 worker 使用不可达 MySQL，真实库无该任务记录属预期（COUNT=${unreachable_count:-查询失败}），不作为 PASS 证据"
+		else
+			fail "MySQL 不可达时 system:ping 投递失败：期望 202，实际 ${POST_STATUS:-000}（body: $(printf '%s' "$POST_RESULT_BODY" | head -c 200)）"
+		fi
+	else
+		if docker ps --format '{{.Names}}' | grep -qx "$ONE_OFF_CONTAINER"; then
+			fail "一次性 worker 启动后未在 60s 内输出 task history disabled WARN（日志尾部：$(tail -n 2 "$ONE_OFF_LOG" 2>/dev/null | tr '\n' ' ' | head -c 300)）"
+		else
+			skip "一次性 worker 未能启动（无法注入不可达 MySQL 配置）：$(tail -n 1 "$ONE_OFF_LOG" 2>/dev/null | head -c 300)"
+		fi
+	fi
+
+	docker stop "$ONE_OFF_CONTAINER" >/dev/null 2>&1 || true
+	wait "$ONE_OFF_PID" 2>/dev/null || true
+else
+	fail "停止 queue-worker 失败，跳过 MySQL 不可达演练"
+fi
+
+if [ "$WORKER_STOPPED" -eq 1 ]; then
+	if docker compose up -d --wait queue-worker >/dev/null 2>&1; then
+		WORKER_STOPPED=0
+		pass "queue-worker 已恢复并 healthy"
+	else
+		fail "queue-worker 恢复失败（请人工执行 docker compose up -d --wait queue-worker）"
+	fi
+fi
+
+# ------------------------------------------- 6. 90 天清理可见（seed → restart → 断言）
+section "6. 90 天清理可见（预置过期行 + 当前行）"
+
+RETENTION_SECONDS=$(duration_to_seconds "$CFG_MYSQL_RETENTION" || true)
+if [ -z "$RETENTION_SECONDS" ] || [ "$RETENTION_SECONDS" -lt 2 ]; then
+	skip "无法解析 mysql.retention（$CFG_MYSQL_RETENTION）或窗口过小（<2s），跳过清理可见性断言"
+else
+	EXPIRED_TASK_ID="${HITL_PREFIX}-cleanup-expired"
+	CURRENT_TASK_ID="${HITL_PREFIX}-cleanup-current"
+	# 过期行需早于 retention；额外留 1h 余量，吸收 MySQL 与 Worker 容器之间的时钟偏差
+	# （实测两者可能有数十秒 drift，只留 1s 会把过期行算到 cutoff 之后）。
+	EXPIRED_OFFSET=$((RETENTION_SECONDS + 3600))
+
+	# started_at 必须早于 completed_at：先按过期偏移回退，再额外提前 10s。
+	SEED_EXPIRED_SQL="INSERT INTO queue_task_history (task_id, task_type, queue, producer_id, correlation_id, retry_count, status, started_at, completed_at, duration_ms, data, data_truncated, error_message) VALUES ('$EXPIRED_TASK_ID', 'system:ping', '$DEFAULT_QUEUE', 'verify-task-history', '$RUN_ID', 0, 'succeeded', DATE_SUB(DATE_SUB(UTC_TIMESTAMP(3), INTERVAL $EXPIRED_OFFSET SECOND), INTERVAL 10 SECOND), DATE_SUB(UTC_TIMESTAMP(3), INTERVAL $EXPIRED_OFFSET SECOND), 0, JSON_OBJECT('probe', 'hitl-expired'), 0, NULL)"
+	SEED_CURRENT_SQL="INSERT INTO queue_task_history (task_id, task_type, queue, producer_id, correlation_id, retry_count, status, started_at, completed_at, duration_ms, data, data_truncated, error_message) VALUES ('$CURRENT_TASK_ID', 'system:ping', '$DEFAULT_QUEUE', 'verify-task-history', '$RUN_ID', 0, 'succeeded', UTC_TIMESTAMP(3), UTC_TIMESTAMP(3), 0, JSON_OBJECT('probe', 'hitl-current'), 0, NULL)"
+
+	seed_ok=1
+	if mysql_exec "$SEED_EXPIRED_SQL" && mysql_exec "$SEED_CURRENT_SQL"; then
+		pass "已预置过期行（早于 retention $((EXPIRED_OFFSET))s）与当前行"
+	else
+		fail "预置清理验收行失败"
+		seed_ok=0
+	fi
+
+	restart_ok=1
+	if docker compose restart queue-worker >/dev/null 2>&1; then
+		pass "queue-worker 已重启（触发启动清理）"
+	else
+		fail "queue-worker 重启失败"
+		restart_ok=0
+	fi
+
+	# 预置或重启失败时不再断言清理结果，避免「行未写入却因 COUNT=0 误判 PASS」。
+	if [ "$seed_ok" -eq 1 ] && [ "$restart_ok" -eq 1 ]; then
+		if wait_mysql_count "SELECT COUNT(*) FROM queue_task_history WHERE task_id='$EXPIRED_TASK_ID'" "0" 90 >/dev/null; then
+			pass "启动清理删除过期行（task_id=$EXPIRED_TASK_ID）"
+		else
+			fail "过期行未被清理（task_id=$EXPIRED_TASK_ID）"
+		fi
+
+		current_count=$(mysql_query "SELECT COUNT(*) FROM queue_task_history WHERE task_id='$CURRENT_TASK_ID'" | tr -d '[:space:]')
+		if [ "$current_count" = "1" ]; then
+			pass "当前行保留（task_id=$CURRENT_TASK_ID）"
+		else
+			fail "当前行未保留（实际 COUNT=${current_count:-查询失败}）"
+		fi
+
+		cleanup_line=$(docker compose logs --no-color --since 5m queue-worker 2>/dev/null | grep 'task history cleanup finished' | tail -n1 || true)
+		if [ -n "$cleanup_line" ]; then
+			info "清理日志：$(printf '%s' "$cleanup_line" | head -c 200)"
+		fi
+	fi
+
+	if mysql_exec "DELETE FROM queue_task_history WHERE task_id='$CURRENT_TASK_ID'"; then
+		pass "清理验收临时行已删除（task_id=$CURRENT_TASK_ID）"
+	else
+		fail "清理验收临时行删除失败（task_id=$CURRENT_TASK_ID）"
+	fi
+fi
+
+# ------------------------------------------------------------- 7. 日志脱敏
+section "7. 日志脱敏（API Key / MySQL 密码 / DSN / data marker）"
+
+logs_rc=0
+all_logs=$(docker compose logs --no-color 2>&1) || logs_rc=$?
+if [ -f "$ONE_OFF_LOG" ]; then
+	all_logs="$all_logs
+$(cat "$ONE_OFF_LOG" 2>/dev/null || true)"
+fi
+
+# 命令失败或日志为空时，下面的「未检出」结论没有证据意义，必须 SKIP 而不是 PASS。
+if [ "$logs_rc" -ne 0 ] || [ -z "$(printf '%s' "$all_logs" | tr -d '[:space:]')" ]; then
+	skip "容器日志读取失败或为空（rc=$logs_rc），跳过脱敏检查"
+else
+case "$all_logs" in
+	*"$API_KEY"*) fail "容器日志中检出 API Key 明文" ;;
+	*) pass "容器日志未检出 API Key 明文" ;;
+esac
+
+if [ -n "${CFG_MYSQL_PASSWORD:-}" ]; then
+	case "$all_logs" in
+		*"$CFG_MYSQL_PASSWORD"*) fail "容器日志中检出 MySQL 密码明文" ;;
+		*) pass "容器日志未检出 MySQL 密码明文" ;;
+	esac
+else
+	pass "配置无 MySQL 密码，跳过 MySQL 密码脱敏检查"
+fi
+
+if printf '%s' "$all_logs" | grep -Eq 'mysql://|@tcp\(|\?parseTime'; then
+	fail "容器日志中检出 MySQL DSN 形式内容"
+else
+	pass "容器日志未检出 MySQL DSN 形式内容"
+fi
+
+if printf '%s' "$all_logs" | grep -Fq "$ACCEPTANCE_MARKER"; then
+	fail "容器日志中检出任务 data marker（$ACCEPTANCE_MARKER）"
+else
+	pass "容器日志未检出任务 data marker"
+fi
+fi
+
+info "hitl 人工复核：docker compose logs --no-color | grep -F '<api-key>' 应无输出"
+info "hitl 人工复核：Asynqmon archived 中可看到模板不存在的 email:send 任务"
+
+# --------------------------------------------------------------------- 汇总
+section "汇总"
+printf 'PASS=%d FAIL=%d SKIP=%d\n' "$PASS_COUNT" "$FAIL_COUNT" "$SKIP_COUNT"
+info "证据保存：DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-task-history 2>&1 | tee verify-task-history-$(date +%Y%m%d-%H%M%S).log"
+info "生产复验：DMS_QUEUE_ACCEPTANCE_NO_BUILD=1 DMS_QUEUE_GATEWAY_API_KEY=<key> DMS_QUEUE_GATEWAY_PRODUCER_ID=<id> bash scripts/verify-task-history（使用已发布镜像，不重建）"
+info "hitl 待办：预发用发布后镜像执行本脚本，FAIL=0 且人工复核后，方可标记故事 5 完成"
+
+if [ "$FAIL_COUNT" -gt 0 ]; then
+	exit 1
+fi

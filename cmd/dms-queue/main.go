@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -192,8 +193,32 @@ func runWorker(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := worker.New(cfg, logger, asynqLogger, registry, history).Run(ctx); err != nil {
-		return fmt.Errorf("run worker: %w", err)
+	// 历史清理随 Worker 一起运行：启动即清理一次，之后按 cleanup_interval 周期执行。
+	// 只有历史适配器可用时才启动；goroutine 必须在本函数返回前退出，避免适配器关闭后仍访问连接池。
+	var cleanupWG sync.WaitGroup
+	if maintenance, ok := history.(port.TaskHistoryMaintenance); ok {
+		cleaner := usecase.NewCleanupTaskHistory(
+			maintenance,
+			cfg.MySQL.Retention,
+			cfg.MySQL.CleanupInterval,
+			cfg.MySQL.CleanupBatchSize,
+			logger,
+		)
+		cleanupWG.Add(1)
+		go func() {
+			defer cleanupWG.Done()
+			cleaner.Run(ctx)
+		}()
+	}
+
+	runErr := worker.New(cfg, logger, asynqLogger, registry, history).Run(ctx)
+
+	// Worker 返回后先取消清理循环并等待其退出，再由 defer 关闭历史适配器。
+	stop()
+	cleanupWG.Wait()
+
+	if runErr != nil {
+		return fmt.Errorf("run worker: %w", runErr)
 	}
 	return nil
 }

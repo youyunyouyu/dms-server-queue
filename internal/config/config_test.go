@@ -21,6 +21,9 @@ const mysqlSection = `mysql:
   max_idle_conns: 5
   conn_max_lifetime: 1h
   write_timeout: 2s
+  retention: 2160h
+  cleanup_interval: 24h
+  cleanup_batch_size: 1000
 `
 
 // validYAML 是测试基线配置，各用例只替换需要验证的字段。
@@ -142,6 +145,15 @@ func TestLoadFromFile(t *testing.T) {
 	}
 	if cfg.MySQL.ConnMaxLifetime != time.Hour || cfg.MySQL.WriteTimeout != 2*time.Second {
 		t.Fatalf("MySQL durations = %v/%v, want 1h/2s", cfg.MySQL.ConnMaxLifetime, cfg.MySQL.WriteTimeout)
+	}
+	if cfg.MySQL.Retention != 2160*time.Hour {
+		t.Fatalf("MySQL.Retention = %v, want 2160h", cfg.MySQL.Retention)
+	}
+	if cfg.MySQL.CleanupInterval != 24*time.Hour {
+		t.Fatalf("MySQL.CleanupInterval = %v, want 24h", cfg.MySQL.CleanupInterval)
+	}
+	if cfg.MySQL.CleanupBatchSize != 1000 {
+		t.Fatalf("MySQL.CleanupBatchSize = %d, want 1000", cfg.MySQL.CleanupBatchSize)
 	}
 }
 
@@ -322,6 +334,12 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "mysql zero conn max lifetime", old: "  conn_max_lifetime: 1h", new: "  conn_max_lifetime: 0s", wantKey: "mysql.conn_max_lifetime"},
 		{name: "mysql invalid write timeout", old: "  write_timeout: 2s", new: "  write_timeout: quickly", wantKey: "mysql.write_timeout"},
 		{name: "mysql zero write timeout", old: "  write_timeout: 2s", new: "  write_timeout: 0s", wantKey: "mysql.write_timeout"},
+		{name: "mysql invalid retention", old: "  retention: 2160h", new: "  retention: 90", wantKey: "mysql.retention"},
+		{name: "mysql zero retention", old: "  retention: 2160h", new: "  retention: 0s", wantKey: "mysql.retention"},
+		{name: "mysql invalid cleanup interval", old: "  cleanup_interval: 24h", new: "  cleanup_interval: daily", wantKey: "mysql.cleanup_interval"},
+		{name: "mysql zero cleanup interval", old: "  cleanup_interval: 24h", new: "  cleanup_interval: 0s", wantKey: "mysql.cleanup_interval"},
+		{name: "mysql negative cleanup batch size", old: "  cleanup_batch_size: 1000", new: "  cleanup_batch_size: -1", wantKey: "mysql.cleanup_batch_size"},
+		{name: "mysql zero cleanup batch size", old: "  cleanup_batch_size: 1000", new: "  cleanup_batch_size: 0", wantKey: "mysql.cleanup_batch_size"},
 	}
 
 	for _, testCase := range tests {
@@ -406,6 +424,9 @@ func TestLoadMySQLDefaults(t *testing.T) {
 		"  max_idle_conns: 5\n",
 		"  conn_max_lifetime: 1h\n",
 		"  write_timeout: 2s\n",
+		"  retention: 2160h\n",
+		"  cleanup_interval: 24h\n",
+		"  cleanup_batch_size: 1000\n",
 	} {
 		content = strings.Replace(content, line, "", 1)
 	}
@@ -429,6 +450,15 @@ func TestLoadMySQLDefaults(t *testing.T) {
 	if cfg.MySQL.WriteTimeout != 2*time.Second {
 		t.Fatalf("MySQL.WriteTimeout = %v, want default 2s", cfg.MySQL.WriteTimeout)
 	}
+	if cfg.MySQL.Retention != 2160*time.Hour {
+		t.Fatalf("MySQL.Retention = %v, want default 2160h", cfg.MySQL.Retention)
+	}
+	if cfg.MySQL.CleanupInterval != 24*time.Hour {
+		t.Fatalf("MySQL.CleanupInterval = %v, want default 24h", cfg.MySQL.CleanupInterval)
+	}
+	if cfg.MySQL.CleanupBatchSize != 1000 {
+		t.Fatalf("MySQL.CleanupBatchSize = %d, want default 1000", cfg.MySQL.CleanupBatchSize)
+	}
 }
 
 // TestLoadWithoutMySQLSectionDisablesHistory 确保「整节缺失」不是配置错误：
@@ -445,5 +475,27 @@ func TestLoadWithoutMySQLSectionDisablesHistory(t *testing.T) {
 	}
 	if cfg.MySQL.Host != "" || cfg.MySQL.Port != 0 {
 		t.Fatalf("MySQL = %+v, want zero value when section is absent", cfg.MySQL)
+	}
+}
+
+// TestLoadMySQLCleanupValues 覆盖历史保留窗口、清理间隔与批量大小的自定义值。
+func TestLoadMySQLCleanupValues(t *testing.T) {
+	content := validYAML
+	content = strings.Replace(content, "  retention: 2160h\n", "  retention: 168h\n", 1)
+	content = strings.Replace(content, "  cleanup_interval: 24h\n", "  cleanup_interval: 6h\n", 1)
+	content = strings.Replace(content, "  cleanup_batch_size: 1000\n", "  cleanup_batch_size: 200\n", 1)
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.MySQL.Retention != 168*time.Hour {
+		t.Fatalf("MySQL.Retention = %v, want 168h", cfg.MySQL.Retention)
+	}
+	if cfg.MySQL.CleanupInterval != 6*time.Hour {
+		t.Fatalf("MySQL.CleanupInterval = %v, want 6h", cfg.MySQL.CleanupInterval)
+	}
+	if cfg.MySQL.CleanupBatchSize != 200 {
+		t.Fatalf("MySQL.CleanupBatchSize = %d, want 200", cfg.MySQL.CleanupBatchSize)
 	}
 }

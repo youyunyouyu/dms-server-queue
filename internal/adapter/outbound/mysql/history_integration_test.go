@@ -509,3 +509,160 @@ func assertDataState(t *testing.T, taskID string, wantDataPresent bool, wantTrun
 		t.Fatalf("data_truncated = %d, want %d for %s", truncated, wantTruncated, taskID)
 	}
 }
+
+// insertHistory 写入一条指定完成时间的记录，用于构造过期/未过期数据。
+func insertHistory(t *testing.T, history *History, taskID string, completedAt time.Time) {
+	t.Helper()
+	record := sampleRecord(taskID)
+	record.CompletedAt = completedAt
+	if err := history.Record(context.Background(), record); err != nil {
+		t.Fatalf("Record(%s) error = %v", taskID, err)
+	}
+}
+
+// countHistory 返回历史表当前行数。
+func countHistory(t *testing.T) int {
+	t.Helper()
+	var count int
+	if err := integrationDB.QueryRow(`SELECT COUNT(*) FROM queue_task_history`).Scan(&count); err != nil {
+		t.Fatalf("count history rows: %v", err)
+	}
+	return count
+}
+
+// TestDeleteExpiredRemovesOnlyExpiredRows 覆盖只删除 completed_at < cutoff 的行。
+func TestDeleteExpiredRemovesOnlyExpiredRows(t *testing.T) {
+	history := newHistory(t, &testLogger{})
+	cutoff := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 3; i++ {
+		insertHistory(t, history, fmt.Sprintf("expired-%d", i), cutoff.Add(-time.Duration(i+1)*time.Hour))
+	}
+	for i := 0; i < 2; i++ {
+		insertHistory(t, history, fmt.Sprintf("recent-%d", i), cutoff.Add(time.Duration(i+1)*time.Hour))
+	}
+
+	deleted, err := history.DeleteExpired(context.Background(), cutoff, 1000)
+	if err != nil {
+		t.Fatalf("DeleteExpired() error = %v, want nil", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("deleted = %d, want 3", deleted)
+	}
+	if got := countHistory(t); got != 2 {
+		t.Fatalf("remaining rows = %d, want 2 (unexpired rows must be kept)", got)
+	}
+}
+
+// TestDeleteExpiredRespectsBatchSize 覆盖超出一批：每次最多删除 batchSize 行，循环可删完全部过期行。
+func TestDeleteExpiredRespectsBatchSize(t *testing.T) {
+	history := newHistory(t, &testLogger{})
+	cutoff := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 5; i++ {
+		insertHistory(t, history, fmt.Sprintf("expired-batch-%d", i), cutoff.Add(-time.Duration(i+1)*time.Hour))
+	}
+
+	total := 0
+	calls := 0
+	for {
+		deleted, err := history.DeleteExpired(context.Background(), cutoff, 2)
+		if err != nil {
+			t.Fatalf("DeleteExpired() error = %v, want nil", err)
+		}
+		calls++
+		if deleted > 2 {
+			t.Fatalf("deleted = %d in one call, want <= 2", deleted)
+		}
+		total += deleted
+		if deleted < 2 {
+			break
+		}
+	}
+
+	if total != 5 {
+		t.Fatalf("total deleted = %d, want 5", total)
+	}
+	if calls != 3 {
+		t.Fatalf("calls = %d, want 3 (2+2+1)", calls)
+	}
+	if got := countHistory(t); got != 0 {
+		t.Fatalf("remaining rows = %d, want 0", got)
+	}
+}
+
+// TestDeleteExpiredIsIdempotent 覆盖重复调用：已删除的行对下一次调用表现为 0 行。
+func TestDeleteExpiredIsIdempotent(t *testing.T) {
+	history := newHistory(t, &testLogger{})
+	cutoff := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 2; i++ {
+		insertHistory(t, history, fmt.Sprintf("expired-idem-%d", i), cutoff.Add(-time.Duration(i+1)*time.Hour))
+	}
+
+	deleted, err := history.DeleteExpired(context.Background(), cutoff, 1000)
+	if err != nil {
+		t.Fatalf("first DeleteExpired() error = %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("first deleted = %d, want 2", deleted)
+	}
+
+	deleted, err = history.DeleteExpired(context.Background(), cutoff, 1000)
+	if err != nil {
+		t.Fatalf("second DeleteExpired() error = %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("second deleted = %d, want 0", deleted)
+	}
+}
+
+// TestDeleteExpiredParallelIsSafe 覆盖两个清理循环并行处理同一批过期数据：均无错误，合计等于过期行数。
+func TestDeleteExpiredParallelIsSafe(t *testing.T) {
+	history := newHistory(t, &testLogger{})
+	cutoff := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+
+	const expiredRows = 7
+	for i := 0; i < expiredRows; i++ {
+		insertHistory(t, history, fmt.Sprintf("expired-parallel-%d", i), cutoff.Add(-time.Duration(i+1)*time.Hour))
+	}
+
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		total    int
+		failures []error
+	)
+	for worker := 0; worker < 2; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				deleted, err := history.DeleteExpired(context.Background(), cutoff, 3)
+				if err != nil {
+					mu.Lock()
+					failures = append(failures, err)
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				total += deleted
+				mu.Unlock()
+				if deleted < 3 {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(failures) != 0 {
+		t.Fatalf("parallel DeleteExpired errors = %v, want none", failures)
+	}
+	if total != expiredRows {
+		t.Fatalf("total deleted = %d, want %d", total, expiredRows)
+	}
+	if got := countHistory(t); got != 0 {
+		t.Fatalf("remaining rows = %d, want 0", got)
+	}
+}

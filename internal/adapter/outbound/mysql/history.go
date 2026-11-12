@@ -40,10 +40,20 @@ ON DUPLICATE KEY UPDATE
     data_truncated = VALUES(data_truncated),
     error_message  = VALUES(error_message)`
 
+// deleteExpiredHistorySQL 按 completed_at 索引删除一批过期记录。
+// ORDER BY completed_at LIMIT 复用 idx_queue_task_history_completed_at，
+// 单批自动提交（不开长事务），避免大表一次性删除造成锁表与主从延迟。
+const deleteExpiredHistorySQL = `
+DELETE FROM queue_task_history
+WHERE completed_at < ?
+ORDER BY completed_at
+LIMIT ?`
+
 // History 是 port.TaskHistory 的 MySQL 实现。
 type History struct {
-	db     *sql.DB
-	logger port.Logger
+	db           *sql.DB
+	logger       port.Logger
+	writeTimeout time.Duration // 单次写入/单批删除的超时，防止慢查询长期占用清理与关停流程
 }
 
 // New 创建历史适配器并做一次带超时的连通性探测。
@@ -73,7 +83,7 @@ func New(cfg config.MySQLConfig, logger port.Logger) (*History, error) {
 		return nil, fmt.Errorf("ping mysql: %w", err)
 	}
 
-	return &History{db: db, logger: logger}, nil
+	return &History{db: db, logger: logger, writeTimeout: timeout}, nil
 }
 
 // newDriverConfig 把强类型配置转换为驱动配置。
@@ -138,6 +148,34 @@ func (h *History) Record(ctx context.Context, record port.TaskHistoryRecord) err
 		return fmt.Errorf("upsert task history: %w", err)
 	}
 	return nil
+}
+
+// DeleteExpired 删除 completed_at 早于 before 的记录，单次最多 batchSize 行。
+// 使用单条短 DELETE 并依赖 completed_at 索引；多副本并行时已删除行对另一方表现为 0 行。
+func (h *History) DeleteExpired(ctx context.Context, before time.Time, batchSize int) (int, error) {
+	if batchSize <= 0 {
+		return 0, fmt.Errorf("delete expired task history: batch size must be >= 1, got %d", batchSize)
+	}
+
+	// 单批 DELETE 也必须受超时约束：慢查询不能无限占住清理循环，否则进程关闭时
+	// cleanupWG.Wait() 会一直等待，拖住 Worker 退出。
+	timeout := h.writeTimeout
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout
+	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	result, err := h.db.ExecContext(execCtx, deleteExpiredHistorySQL, before.UTC(), batchSize)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired task history: %w", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("read deleted task history rows: %w", err)
+	}
+	return int(affected), nil
 }
 
 // Close 释放连接池。
