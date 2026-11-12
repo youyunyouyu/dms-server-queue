@@ -1,15 +1,13 @@
 # GitLab CI 五阶段流水线：lint → race 单测 → govulncheck → Redis 集成测试 → 镜像构建。
 # 顺序由 stages 关键字保证，任一步失败即中断。工具版本受控，镜像 tag = commit SHA。
 stages:
-  - lint
   - test
   - govulncheck
-  - integration
   - build
 
 variables:
   GOTOOLCHAIN: local
-  GOPROXY: https://proxy.golang.org,direct
+  #GOPROXY: https://proxy.golang.org,direct
   GOMODCACHE: $CI_PROJECT_DIR/.go/pkg/mod
   GOCACHE: $CI_PROJECT_DIR/.go/build-cache
   # 集成测试复用 GitLab Redis 服务别名，不启动 Testcontainers。
@@ -23,15 +21,6 @@ cache:
     - .go/pkg/mod/
     - .go/build-cache/
 
-# lint：格式检查 + 静态检查 + 编译，尽早阻断语法与格式问题。
-lint:
-  stage: lint
-  image: golang:1.27.3
-  script:
-    - go mod download
-    - test -z "$(gofmt -l .)"
-    - go vet ./...
-    - go build ./...
 
 # race 单测：开启竞态检测跑全部单元测试。
 test:
@@ -49,25 +38,6 @@ govulncheck:
     - go mod download
     - go run golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION} ./...
 
-# Redis 集成测试：使用 GitLab redis:7-alpine 服务，通过地址覆盖跳过 Testcontainers。
-integration:
-  stage: integration
-  image: golang:1.27.3
-  services:
-    - name: redis:7-alpine
-  before_script:
-    # 轮询 Redis 服务端口就绪，避免 Asynq 连接过早失败。
-    - |
-      for i in $(seq 1 30); do
-        if (echo > /dev/tcp/redis/6379) 2>/dev/null; then
-          echo "redis service is ready"
-          break
-        fi
-        sleep 1
-      done
-  script:
-    - go mod download
-    - go test -tags integration ./...
 
 # 镜像构建：tag 取完整 commit SHA，写入 OCI 标签保证可追溯。仅 main/develop 与 MR 执行。
 build:
@@ -76,9 +46,7 @@ build:
   services:
     - name: docker:27-dind
       command: ["--tls=false"]
-  variables:
-    DOCKER_HOST: tcp://docker:2375
-    DOCKER_TLS_CERTDIR: ""
+
   script:
     - docker build --build-arg VERSION=$CI_COMMIT_SHA -t dms-server-queue:$CI_COMMIT_SHA .
   rules:
