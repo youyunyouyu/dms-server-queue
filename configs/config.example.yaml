@@ -108,3 +108,37 @@ mysql:
   cleanup_interval: 24h
   # 单批删除行数：每批一条短 DELETE（autocommit），命中满批则继续下一批；默认 1000。
   cleanup_batch_size: 1000
+
+# centrifugo 节 — Centrifugo Raw Device 汇总频道 Consumer 配置（可选）。
+# 整节缺失或 enabled=false 时 Consumer 不启动，Gateway/Worker 正常运行。
+# token 为敏感值，不入日志，只通过配置文件或 Secret 注入。
+centrifugo:
+  # enabled=true 时 Consumer 连接 Centrifugo 并订阅汇总频道；false 时跳过。
+  enabled: false
+  # Centrifugo WebSocket endpoint，如 "ws://centrifugo:8000/connection/websocket"。
+  # enabled=true 时必填。
+  endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
+  # 汇总频道名，默认 $device:events。
+  channel: "$device:events"
+  # Consumer 身份认证 token（服务端凭证，敏感值）。
+  token: "${CENTRIFUGO_CONSUMER_TOKEN}"
+  # 订阅 token：$device:events 为私有频道，Centrifugo 开启订阅鉴权时必填，
+  # 否则即使连接成功也会被拒绝订阅（敏感值）。
+  subscription_token: "${CENTRIFUGO_CONSUMER_SUB_TOKEN}"
+  # 指数退避重连配置；enabled=true 时断开后自动重连。
+  reconnect:
+    enabled: true
+    initial_delay: 1s
+    max_delay: 30s
+
+# device_message 节 — device:message 任务的 PHP 内部 API 调用配置。
+# PHP endpoint + path 固定来自配置，不从 payload 读取（SSRF 防护）。
+device_message:
+  # PHP dms-server 内部 API 基础地址，如 "http://php.example.internal:9000"。
+  php_endpoint: "http://dms-server.example.internal:9000"
+  # PHP 内部 API 路径，默认 /internal/device/messages。
+  php_path: "/internal/device/messages"
+  # PHP HTTP 调用超时，默认 10s。
+  php_timeout: 10s
+  # 业务幂等 TTL，event_id 去重窗口，默认 24h。
+  biz_idempotency_ttl: 24h

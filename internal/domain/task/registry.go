@@ -59,7 +59,7 @@ type Registry struct {
 }
 
 // NewRegistry 创建并初始化任务类型注册表。
-// system:ping、email:send、http:post 的 Handler 由调用方注入（Application 层实现），此处先留 nil。
+// system:ping、email:send、http:post、device:message 的 Handler 由调用方注入（Application 层实现），此处先留 nil。
 func NewRegistry() *Registry {
 	return &Registry{
 		definitions: map[Type]Definition{
@@ -89,6 +89,15 @@ func NewRegistry() *Registry {
 				AllowedQueues:   []string{QueueCritical, QueueDefault, QueueLow},
 				ValidatePayload: ValidateHTTPPayload,
 				Handler:         nil, // Story 4.3 注入 application/handler.HTTPPostHandler
+			},
+			TypeDeviceMessage: {
+				Type:            TypeDeviceMessage,
+				DefaultQueue:    QueueDefault,
+				Timeout:         30 * time.Second,
+				MaxRetry:        3,
+				AllowedQueues:   []string{QueueCritical, QueueDefault, QueueLow},
+				ValidatePayload: ValidateDeviceMessagePayload,
+				Handler:         nil, // Centrifugo Consumer 项目注入 application/handler.DeviceMessageHandler
 			},
 		},
 	}

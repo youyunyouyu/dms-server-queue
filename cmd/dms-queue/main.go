@@ -15,6 +15,7 @@ import (
 
 	"github.com/hibiken/asynq"
 
+	centrifugoadapter "dms-server-queue/internal/adapter/inbound/centrifugo"
 	httpadapter "dms-server-queue/internal/adapter/inbound/http"
 	"dms-server-queue/internal/adapter/inbound/worker"
 	asynqadapter "dms-server-queue/internal/adapter/outbound/asynq"
@@ -34,7 +35,8 @@ const usage = `用法：dms-queue <command>
 
 可用子命令：
   gateway        启动 HTTP 健康检查与任务投递服务
-  worker         启动任务 Worker
+  worker         启动任务 Worker（消费 device:message 等任务类型）
+  consumer       启动 Centrifugo Raw Device 汇总频道 Consumer
   enqueue-ping   投递一条 system:ping 冒烟任务`
 
 // errUsage 表示命令行用法错误，主函数打印用法并以非零状态退出。
@@ -57,7 +59,7 @@ func run(args []string) error {
 	}
 
 	command := args[0]
-	if command != "gateway" && command != "worker" && command != "enqueue-ping" {
+	if command != "gateway" && command != "worker" && command != "consumer" && command != "enqueue-ping" {
 		return fmt.Errorf("%w: unknown command %q", errUsage, command)
 	}
 
@@ -68,9 +70,9 @@ func run(args []string) error {
 
 	base, logger := observability.NewLogger(cfg.LogLevel)
 	defer func() {
-		if err := base.Sync(); err != nil {
-			fmt.Fprintln(os.Stderr, "flush logs:", err)
-		}
+		// zap 对 stdout 调用 Sync 在 Windows 上会返回 "The handle is invalid"，
+		// 这是平台已知行为（stdout 无法 fsync），不属于真实错误，忽略即可。
+		_ = base.Sync()
 	}()
 
 	registry := task.NewRegistry()
@@ -81,6 +83,8 @@ func run(args []string) error {
 		return runGateway(cfg, logger, registry)
 	case "worker":
 		return runWorker(cfg, logger, observability.NewAsynqLogger(base), registry)
+	case "consumer":
+		return runConsumer(cfg, logger, registry)
 	case "enqueue-ping":
 		return runEnqueuePing(cfg, logger, registry)
 	default:
@@ -176,6 +180,23 @@ func runWorker(cfg config.Config, logger port.Logger, asynqLogger asynq.Logger, 
 	)
 	if registered := registry.RegisterHandler(task.TypeHTTPPost, httpPostHandler.Handle); !registered {
 		return fmt.Errorf("worker: failed to register handler for %q (not found in registry)", task.TypeHTTPPost)
+	}
+
+	// ===== device:message Handler 装配 =====
+	phpHTTPClient := httpclientadapter.NewClient(cfg.DeviceMessage.PHPTTimeout)
+	deviceMsgHandler := handler.NewDeviceMessageHandler(
+		phpHTTPClient,
+		bizIdempotency,
+		cfg.DeviceMessage.BizIdempotencyTTL,
+		cfg.DeviceMessage.PHPEndpoint,
+		cfg.DeviceMessage.PHPPath,
+		logger,
+	)
+	if registered := registry.RegisterHandler(task.TypeDeviceMessage, deviceMsgHandler.Handle); !registered {
+		return fmt.Errorf("worker: failed to register handler for %q (not found in registry)", task.TypeDeviceMessage)
+	}
+	if cfg.DeviceMessage.PHPEndpoint == "" {
+		logger.Warn("device:message handler registered but php_endpoint is empty; worker must be configured to process device messages")
 	}
 
 	// ===== 任务历史旁路装配 =====
@@ -278,4 +299,41 @@ func newCorrelationID() (string, error) {
 		return "", fmt.Errorf("read random bytes: %w", err)
 	}
 	return hex.EncodeToString(buffer[:]), nil
+}
+
+// runConsumer 启动 Centrifugo Raw Device 汇总频道 Consumer。
+// 依赖：Centrifugo Consumer 配置（centrifugo）+ Redis（用于 EnqueueTask 幂等）。
+// 配置中 centrifugo.enabled=false 时 Consumer 不启动、进程直接退出（退出码 0）。
+func runConsumer(cfg config.Config, logger port.Logger, registry *task.Registry) error {
+	if !cfg.Centrifugo.Enabled {
+		logger.Info("centrifugo consumer not enabled in config; nothing to do")
+		return nil
+	}
+
+	// Redis 客户端供 EnqueueTask IdempotencyStore 共享
+	redisClient := redisadapter.NewClient(cfg.Redis.Addr, cfg.Redis.Username, cfg.Redis.Password, cfg.Redis.DB)
+	defer func() {
+		if err := redisClient.Close(); err != nil {
+			logger.Warn("close redis client failed", port.F("error", err))
+		}
+	}()
+
+	publisher := asynqadapter.NewClient(cfg.Redis, registry)
+	defer func() {
+		if err := publisher.Close(); err != nil {
+			logger.Warn("close asynq client failed", port.F("error", err))
+		}
+	}()
+
+	idempotencyStore := redisadapter.NewIdempotencyStore(redisClient, cfg.Gateway.Idempotency.TTL)
+	enqueueTask := usecase.NewEnqueueTask(publisher, registry, idempotencyStore)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	consumer := centrifugoadapter.NewConsumer(cfg.Centrifugo, enqueueTask, logger)
+	if err := consumer.Run(ctx); err != nil {
+		return fmt.Errorf("run centrifugo consumer: %w", err)
+	}
+	return nil
 }

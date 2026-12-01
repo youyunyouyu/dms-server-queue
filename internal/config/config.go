@@ -67,6 +67,8 @@ type Config struct {
 	Email           EmailConfig
 	HTTPOutbound    HTTPOutboundConfig
 	MySQL           MySQLConfig
+	Centrifugo      CentrifugoConfig
+	DeviceMessage   DeviceMessageConfig
 	Concurrency     int
 	Queues          map[string]int
 	DefaultQueue    string
@@ -125,6 +127,36 @@ type MySQLConfig struct {
 	CleanupBatchSize int
 }
 
+// CentrifugoConfig 描述 Centrifugo Raw Device 汇总频道 Consumer 配置。
+// Enabled 为 false 时 Consumer 不启动，Gateway/Worker 正常运行。
+// Token 属于敏感值，只通过配置文件或 Secret 注入，禁止进入日志。
+// SubscriptionToken 用于订阅私有频道（如 $device:events），同样属于敏感值。
+// Reconnect 控制指数退避重连：InitialDelay 起步，最大 MaxDelay。
+type CentrifugoConfig struct {
+	Enabled           bool
+	Endpoint          string
+	Channel           string
+	Token             string // 连接 token，敏感值，绝不进入日志
+	SubscriptionToken string // 订阅 token，敏感值，绝不进入日志
+	Reconnect         ReconnectConfig
+}
+
+// ReconnectConfig 控制 Consumer 断开重连的指数退避参数。
+type ReconnectConfig struct {
+	Enabled      bool
+	InitialDelay time.Duration
+	MaxDelay     time.Duration
+}
+
+// DeviceMessageConfig 描述 device:message 任务的 PHP 内部 API 调用与幂等配置。
+// PHP Endpoint + Path 固定来自配置，不从 payload 读取（SSRF 防护）。
+type DeviceMessageConfig struct {
+	PHPEndpoint       string
+	PHPPath           string
+	PHPTTimeout       time.Duration
+	BizIdempotencyTTL time.Duration
+}
+
 // 任务历史库默认值：端口 3306、连接池 10/5、连接寿命 1h、单次写入超时 2s；
 // 历史保留 90 天（2160h）、每 24h 清理一次、单批最多 1000 行。
 const (
@@ -136,6 +168,20 @@ const (
 	defaultMySQLRetention        = 90 * 24 * time.Hour
 	defaultMySQLCleanupInterval  = 24 * time.Hour
 	defaultMySQLCleanupBatchSize = 1000
+)
+
+// Centrifugo Consumer 默认值：初始重连延迟 1s、最大重连延迟 30s。
+const (
+	defaultCentrifugoReconnectInitialDelay = 1 * time.Second
+	defaultCentrifugoReconnectMaxDelay     = 30 * time.Second
+	defaultCentrifugoChannel               = "$device:events"
+)
+
+// device:message 默认值：PHP 调用超时 10s、业务幂等 TTL 24h。
+const (
+	defaultDeviceMessagePHPTTimeout = 10 * time.Second
+	defaultDeviceMessageBizIdempTTL = 24 * time.Hour
+	defaultDeviceMessagePHPPath     = "/internal/device/messages"
 )
 
 // mysqlFileConfig 对应 configs/config.yaml 的 mysql 节。
@@ -210,6 +256,36 @@ type fileConfig struct {
 		IdempotencyTTL string   `yaml:"idempotency_ttl"`
 	} `yaml:"http_outbound"`
 	MySQL *mysqlFileConfig `yaml:"mysql"`
+	// Centrifugo 节 — Centrifugo Consumer 配置；整节缺失时 Enabled=false，Consumer 不启动。
+	Centrifugo *centrifugoFileConfig `yaml:"centrifugo"`
+	// DeviceMessage 节 — device:message 任务的 PHP API 调用配置。
+	DeviceMessage *deviceMessageFileConfig `yaml:"device_message"`
+}
+
+// centrifugoFileConfig 对应 configs/config.yaml 的 centrifugo 节。
+// 使用指针承载：整节缺失 → Enabled=false；节存在但字段缺失按默认值填充。
+type centrifugoFileConfig struct {
+	Enabled  bool   `yaml:"enabled"`
+	Endpoint string `yaml:"endpoint"`
+	Channel  string `yaml:"channel"`
+	Token    string `yaml:"token"`
+	// SubscriptionToken 订阅 token：Centrifugo 端开启频道 token 校验时必填，
+	// 否则订阅私有频道会被服务端拒绝。
+	SubscriptionToken string `yaml:"subscription_token"`
+	Reconnect         struct {
+		Enabled      bool   `yaml:"enabled"`
+		InitialDelay string `yaml:"initial_delay"`
+		MaxDelay     string `yaml:"max_delay"`
+	} `yaml:"reconnect"`
+}
+
+// deviceMessageFileConfig 对应 configs/config.yaml 的 device_message 节。
+// 使用指针承载：整节缺失时仍构造默认值（PHPEndpoint 为空 → Handler 装配时告警）。
+type deviceMessageFileConfig struct {
+	PHPEndpoint       string `yaml:"php_endpoint"`
+	PHPPath           string `yaml:"php_path"`
+	PHPTTimeout       string `yaml:"php_timeout"`
+	BizIdempotencyTTL string `yaml:"biz_idempotency_ttl"`
 }
 
 // Load 读取并校验 YAML 配置文件；路径为空时使用 DefaultPath。
@@ -319,6 +395,16 @@ func (raw fileConfig) toConfig() (Config, error) {
 		return Config{}, err
 	}
 
+	centrifugoConfig, err := parseCentrifugoConfig(raw.Centrifugo)
+	if err != nil {
+		return Config{}, err
+	}
+
+	deviceMessageConfig, err := parseDeviceMessageConfig(raw.DeviceMessage)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
 		Redis: asynq.RedisClientOpt{
 			Addr:     addr,
@@ -340,6 +426,8 @@ func (raw fileConfig) toConfig() (Config, error) {
 		Email:           email,
 		HTTPOutbound:    httpOutbound,
 		MySQL:           mysqlConfig,
+		Centrifugo:      centrifugoConfig,
+		DeviceMessage:   deviceMessageConfig,
 		Concurrency:     concurrency,
 		Queues:          queues,
 		DefaultQueue:    defaultQueueName,
@@ -745,4 +833,131 @@ func parseMySQLDuration(raw string, defaultValue time.Duration, key string) (tim
 		return 0, fmt.Errorf("%s must be positive, got %q", key, value)
 	}
 	return duration, nil
+}
+
+// parseCentrifugoConfig 校验 centrifugo 节并应用默认值。
+// 整节缺失（raw == nil）时返回 Enabled=false 的零值，Consumer 不启动。
+// 节存在且 enabled=true 时，endpoint 必填；channel 空取默认 "$device:events"；
+// reconnect 子节空时默认启用重连并应用初始/最大延迟。
+func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) {
+	if raw == nil {
+		return CentrifugoConfig{
+			Enabled: false,
+		}, nil
+	}
+
+	enabled := raw.Enabled
+	if !enabled {
+		// 节存在但 enabled=false → 禁用，不校验 endpoint/channel
+		return CentrifugoConfig{
+			Enabled:   false,
+			Reconnect: ReconnectConfig{Enabled: true, InitialDelay: defaultCentrifugoReconnectInitialDelay, MaxDelay: defaultCentrifugoReconnectMaxDelay},
+		}, nil
+	}
+
+	endpoint := strings.TrimSpace(raw.Endpoint)
+	if endpoint == "" {
+		return CentrifugoConfig{}, fmt.Errorf("centrifugo.endpoint must not be empty when centrifugo.enabled=true")
+	}
+
+	channel := strings.TrimSpace(raw.Channel)
+	if channel == "" {
+		channel = defaultCentrifugoChannel
+	}
+
+	token := raw.Token
+	subscriptionToken := raw.SubscriptionToken
+
+	// 重连配置：空时默认启用 + 默认延迟
+	reconnectEnabled := raw.Reconnect.Enabled || (strings.TrimSpace(raw.Reconnect.InitialDelay) == "" && strings.TrimSpace(raw.Reconnect.MaxDelay) == "")
+	initialDelay := defaultCentrifugoReconnectInitialDelay
+	maxDelay := defaultCentrifugoReconnectMaxDelay
+
+	if strings.TrimSpace(raw.Reconnect.InitialDelay) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(raw.Reconnect.InitialDelay))
+		if err != nil {
+			return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.initial_delay must be a valid duration such as 1s: %w", err)
+		}
+		if parsed <= 0 {
+			return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.initial_delay must be positive, got %q", raw.Reconnect.InitialDelay)
+		}
+		initialDelay = parsed
+	}
+
+	if strings.TrimSpace(raw.Reconnect.MaxDelay) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(raw.Reconnect.MaxDelay))
+		if err != nil {
+			return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.max_delay must be a valid duration such as 30s: %w", err)
+		}
+		if parsed <= 0 {
+			return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.max_delay must be positive, got %q", raw.Reconnect.MaxDelay)
+		}
+		maxDelay = parsed
+	}
+
+	if maxDelay < initialDelay {
+		return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.max_delay must be >= initial_delay, got max=%v initial=%v", maxDelay, initialDelay)
+	}
+
+	return CentrifugoConfig{
+		Enabled:           true,
+		Endpoint:          endpoint,
+		Channel:           channel,
+		Token:             token,             // 连接 token，敏感值，日志层负责脱敏
+		SubscriptionToken: subscriptionToken, // 订阅 token，敏感值，日志层负责脱敏
+		Reconnect: ReconnectConfig{
+			Enabled:      reconnectEnabled,
+			InitialDelay: initialDelay,
+			MaxDelay:     maxDelay,
+		},
+	}, nil
+}
+
+// parseDeviceMessageConfig 校验 device_message 节并应用默认值。
+// 整节缺失或 PHPEndpoint 为空时仍返回零值结构（Handler 装配时检查并告警）。
+// PHPTTimeout 默认 10s，PHPPath 默认 /internal/device/messages，BizIdempotencyTTL 默认 24h。
+func parseDeviceMessageConfig(raw *deviceMessageFileConfig) (DeviceMessageConfig, error) {
+	cfg := DeviceMessageConfig{
+		PHPEndpoint:       "",
+		PHPPath:           defaultDeviceMessagePHPPath,
+		PHPTTimeout:       defaultDeviceMessagePHPTTimeout,
+		BizIdempotencyTTL: defaultDeviceMessageBizIdempTTL,
+	}
+
+	if raw == nil {
+		return cfg, nil
+	}
+
+	cfg.PHPEndpoint = strings.TrimSpace(raw.PHPEndpoint)
+
+	path := strings.TrimSpace(raw.PHPPath)
+	if path != "" {
+		cfg.PHPPath = path
+	}
+
+	timeoutStr := strings.TrimSpace(raw.PHPTTimeout)
+	if timeoutStr != "" {
+		timeout, err := time.ParseDuration(timeoutStr)
+		if err != nil {
+			return DeviceMessageConfig{}, fmt.Errorf("device_message.php_timeout must be a valid duration such as 10s: %w", err)
+		}
+		if timeout <= 0 {
+			return DeviceMessageConfig{}, fmt.Errorf("device_message.php_timeout must be positive, got %q", timeoutStr)
+		}
+		cfg.PHPTTimeout = timeout
+	}
+
+	idempTTLStr := strings.TrimSpace(raw.BizIdempotencyTTL)
+	if idempTTLStr != "" {
+		idempTTL, err := time.ParseDuration(idempTTLStr)
+		if err != nil {
+			return DeviceMessageConfig{}, fmt.Errorf("device_message.biz_idempotency_ttl must be a valid duration such as 24h: %w", err)
+		}
+		if idempTTL <= 0 {
+			return DeviceMessageConfig{}, fmt.Errorf("device_message.biz_idempotency_ttl must be positive, got %q", idempTTLStr)
+		}
+		cfg.BizIdempotencyTTL = idempTTL
+	}
+
+	return cfg, nil
 }

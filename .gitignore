@@ -19,3 +19,5 @@ _bmad-output/
 agent/
 # Delve / IDE 调试产物，避免大二进制再次入库
 __debug_bin*
+
+htpasswd
