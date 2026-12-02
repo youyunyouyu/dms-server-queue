@@ -47,6 +47,13 @@ type DeviceMessageHandler struct {
 	logger      port.Logger
 }
 
+type Meta struct {
+	EventID      string `json:"event_id"`
+	DeviceID     string `json:"device_id"`
+	ConnectionID string `json:"connection_id"`
+	MessageType  int    `json:"message_type"`
+}
+
 // NewDeviceMessageHandler 创建 DeviceMessageHandler — Composition Root 装配时调用。
 func NewDeviceMessageHandler(
 	httpClient port.HTTPClient,
@@ -165,21 +172,39 @@ func (h *DeviceMessageHandler) Handle(ctx context.Context, envelope task.Envelop
 }
 
 // buildPHPRequestBody 构造成 PHP 内部 API 期望的 JSON 请求体。
+// payload 业务字段平铺到顶层，meta 与 payload 同层。
+//
+// 不能用 "struct { Meta ...; json.RawMessage }" 的 embedded 写法 ——
+// Go 的 json.Marshal 会直接调用 embedded json.RawMessage 的 MarshalJSON，
+// 导致 Meta 字段被静默丢弃（见 https://pkg.go.dev/encoding/json#Marshaler）。
 func (h *DeviceMessageHandler) buildPHPRequestBody(payload task.DeviceMessagePayload) ([]byte, error) {
-	reqBody := struct {
-		EventID      string          `json:"event_id"`
-		DeviceID     string          `json:"device_id"`
-		ConnectionID string          `json:"connection_id"`
-		MessageType  int             `json:"message_type"`
-		Payload      json.RawMessage `json:"payload"`
-	}{
+	// 把设备 payload 展开成 map，后续与 meta 合并
+	var merged map[string]json.RawMessage
+	if err := json.Unmarshal(payload.Payload, &merged); err != nil {
+		// payload 不是 object（虽然 Validate 已校验过，这里兜底）：退而用空 map
+		merged = map[string]json.RawMessage{}
+	}
+
+	metaBytes, err := json.Marshal(Meta{
 		EventID:      payload.EventID,
 		DeviceID:     payload.DeviceID,
 		ConnectionID: payload.ConnectionID,
 		MessageType:  payload.MessageType,
-		Payload:      payload.Payload,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal meta: %w", err)
 	}
-	return json.Marshal(reqBody)
+	merged["meta"] = metaBytes
+
+	result, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("marshal merged body: %w", err)
+	}
+
+	h.logger.Debug("device:message php request body",
+		port.F("reqBody", string(result)),
+	)
+	return result, nil
 }
 
 // classifyHTTPError 根据 HTTP 状态码判断 PermanentError（4xx 非 408/429）或可恢复 error（5xx/408/429）。

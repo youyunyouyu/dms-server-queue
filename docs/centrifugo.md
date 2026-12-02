@@ -257,7 +257,7 @@ sequenceDiagram
 - 仅允许授权的 Queue Consumer 身份订阅。
 - 普通设备不能订阅 `$device:events`。
 - 不应通过公开频道或匿名访问实现消息汇总。
-- 订阅凭证使用独立的服务端身份。
+- 订阅授权通过连接令牌（Connection Token）的 `channels` claim 实现，使用独立的服务端身份；不再为每个频道单独签发订阅令牌。
 - 设备身份认证与 Queue Consumer 身份认证必须分离。
 
 具体使用哪种 Centrifugo namespace、订阅授权方式及服务端凭证配置，应根据当前项目 `dev` 分支的配置体系实现。
@@ -331,7 +331,7 @@ internal/
 |---|---|
 | client.go | Centrifugo 客户端连接管理 |
 | consumer.go | 消费消息、处理生命周期 |
-| subscriber.go | 频道订阅与消息接收 |
+| handler_device_message.go | 按频道注册的消息 Handler（当前处理 `$device:events`） |
 | envelope.go | Centrifugo 消息 Envelope 解析和校验 |
 | consumer_test.go | 消费逻辑测试 |
 | device_message.go | 设备消息任务定义 |
@@ -343,11 +343,13 @@ internal/
 
 该 Consumer 与现有 Gin HTTP Gateway 并行运行，不应依赖 HTTP 请求生命周期。
 
-订阅频道：
+订阅频道（自动订阅）：
 
 ```text
 $device:events
 ```
+
+Consumer 不主动调用订阅。订阅由 Centrifugo 在连接认证成功后，依据连接令牌（Connection Token）中的 `channels` claim 自动完成；Consumer 只需为每个期望频道注册一个 Handler，收到 Publication 后按 channel 分发到对应 Handler。
 
 工作流程：
 
@@ -448,11 +450,14 @@ Consumer 必须具备独立、可管理的生命周期。
 
 要求：
 
-1. 服务启动时建立 Centrifugo 连接。
-2. 连接成功后订阅 `$device:events`。
+1. 服务启动时建立 Centrifugo 连接（携带连接令牌）。
+2. 连接成功后由 Centrifugo 依据连接令牌自动订阅，Consumer 不再主动订阅。
 3. 连接断开后自动重连。
-4. 重连成功后自动重新订阅。
-5. 连接和订阅状态应可观测。
+4. 重连成功后 Centrifugo 自动重新订阅，Consumer 重置订阅状态并重新追踪 Ready。
+5. 连接和订阅状态应可观测，维护 Connecting / Connected / Ready 三态：
+   - Connecting：正在连接。
+   - Connected：WebSocket 连接成功。
+   - Ready：配置期望的所有频道均已订阅成功。
 6. 支持 Context 取消。
 7. 收到 SIGTERM 或 SIGINT 时优雅退出。
 8. 退出过程中停止接收新消息，并按客户端协议完成必要的清理。
@@ -465,7 +470,8 @@ Consumer 必须具备独立、可管理的生命周期。
 centrifugo:
   enabled: true
   endpoint: "ws://centrifugo:8000/connection/websocket"
-  channel: "$device:events"
+  channels:
+    - "$device:events"
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
   reconnect:
     enabled: true
@@ -486,7 +492,7 @@ centrifugo:
 | 设备 ID 无效 | 拒绝投递，记录告警 |
 | Asynq 入队失败 | 记录失败，按消息传输能力决定重试或补偿 |
 | Centrifugo 断开 | 自动重连 |
-| 订阅失败 | 重新订阅并记录告警 |
+| 自动订阅缺失/漂移 | 记录告警（连接令牌 channels 与配置不一致），不阻塞连接 |
 | Consumer 配置错误 | 启动失败或明确禁用，不能静默运行 |
 
 特别注意：
@@ -849,7 +855,8 @@ centrifugo:
 centrifugo:
   enabled: true
   endpoint: "${CENTRIFUGO_ENDPOINT}"
-  channel: "$device:events"
+  channels:
+    - "$device:events"
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
 
 device_message:

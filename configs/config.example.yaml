@@ -109,22 +109,23 @@ mysql:
   # 单批删除行数：每批一条短 DELETE（autocommit），命中满批则继续下一批；默认 1000。
   cleanup_batch_size: 1000
 
-# centrifugo 节 — Centrifugo Raw Device 汇总频道 Consumer 配置（可选）。
+# centrifugo 节 — Centrifugo Consumer 配置（可选）。
 # 整节缺失或 enabled=false 时 Consumer 不启动，Gateway/Worker 正常运行。
+# Consumer 采用连接令牌自动订阅：token 中携带的 channels claim 由 Centrifugo 在连接
+# 认证后自动完成订阅，Consumer 不再主动订阅，也不使用单独的订阅令牌。
 # token 为敏感值，不入日志，只通过配置文件或 Secret 注入。
 centrifugo:
-  # enabled=true 时 Consumer 连接 Centrifugo 并订阅汇总频道；false 时跳过。
+  # enabled=true 时 Consumer 连接 Centrifugo 并接收自动订阅频道的消息；false 时跳过。
   enabled: false
   # Centrifugo WebSocket endpoint，如 "ws://centrifugo:8000/connection/websocket"。
   # enabled=true 时必填。
   endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
-  # 汇总频道名，默认 $device:events。
-  channel: "$device:events"
-  # Consumer 身份认证 token（服务端凭证，敏感值）。
+  # 期望被自动订阅的频道列表，应与连接令牌 token 中的 channels 保持一致。
+  # 用于 Consumer 的 Ready 判定与漂移告警；为空时默认 ["$device:events"]。
+  channels:
+    - "$device:events"
+  # Consumer 连接令牌（服务端凭证，敏感值）；其中需携带上述 channels 以触发自动订阅。
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
-  # 订阅 token：$device:events 为私有频道，Centrifugo 开启订阅鉴权时必填，
-  # 否则即使连接成功也会被拒绝订阅（敏感值）。
-  subscription_token: "${CENTRIFUGO_CONSUMER_SUB_TOKEN}"
   # 指数退避重连配置；enabled=true 时断开后自动重连。
   reconnect:
     enabled: true

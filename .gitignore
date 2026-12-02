@@ -21,3 +21,4 @@ agent/
 __debug_bin*
 
 htpasswd
+queue.exe

@@ -187,3 +187,16 @@
   **脱敏检查**：对 gateway/worker/asynqmon/asynqmon-proxy 与一次性 worker 日志全量检查 API Key、MySQL 密码、DSN 形式（`mysql://`/`@tcp(`/`?parseTime`）及任务 `data` marker；任一命中即 FAIL。
 - 理由：MySQL 不可达与清理可见性无法用纯 Go 集成测试在真实发布镜像上取证；一次性容器与临时配置能提供同等证据强度，同时避免要求验收机安装客户端、避免停共享依赖。
 - 已知局限：脚本要求 Docker 与 Compose v2，且在 Windows 上需在 WSL/Linux bash 执行（临时配置挂载与路径转换约束与既有验收脚本一致）；MySQL 不可达演练会短暂停止本机 worker，若环境存在多个 worker 副本，投递可能被其他副本消费；临时配置只改写 host/port，不会验证其他 MySQL 配置项。
+
+## 2026-12-01
+
+### D-022：Centrifugo Consumer 改为连接令牌自动订阅 + 多 Handler 分发
+
+- 相关文档：`docs/centrifugo.md`、`.trae/specs/centrifugo-consumer/`（原主动订阅方案，已由本决策修订）
+- 摘要：
+  **订阅模型**：Consumer 不再主动调用 `client.NewSubscription`/`Subscribe`，也不再为每个频道单独签发订阅令牌（`subscription_token`）。Centrifugo 在连接认证成功后，依据连接令牌（Connection Token）中的 `channels` claim 自动完成订阅；Consumer 只携带一个连接令牌建立 WebSocket 连接。
+  **多 Handler 分发**：`Consumer` 维护 `map[channel]Handler`，通过 `RegisterHandler(channel, h)` 注册；收到自动订阅频道的 Publication（`client.OnPublication`）后按 `event.Channel` 分发到对应 Handler。当前仅迁移并注册 `$device:events`→`device:message` 的 `deviceMessageHandler`；`$device:raw`/`$device:status`/`$device:command` 等新频道须先定义其任务契约（Domain 任务类型 + Payload + 校验 + Worker Handler）再注册，不编造业务规则。
+  **连接三态**：维护 Connecting / Connected / Ready（配置 `centrifugo.channels` 列出的期望频道全部收到 `OnSubscribed` 事件即 Ready）；每次 `OnConnecting`/`OnConnected`/`OnDisconnected` 重置订阅追踪集合，重连后重新计算 Ready。连接令牌的 `channels` 与配置不一致时只 WARN，不阻塞连接。
+  **配置破坏性变更**：`centrifugo.channel`（字符串）改为 `centrifugo.channels`（列表，空则默认 `["$device:events"]`）；移除 `centrifugo.subscription_token`。因配置加载使用 `yaml.KnownFields(true)` 严格模式，仍含旧键的配置会加载失败，部署前必须迁移配置。
+- 理由：连接令牌自动订阅是 Centrifugo 原生能力，单一令牌承载多频道授权，避免为每个频道维护订阅令牌与主动订阅生命周期；多 Handler 分发让单连接可处理多频道且各频道业务解耦，符合六边形架构（Consumer 只做连接与分发，业务投递由 Handler 经 UseCase 完成）；三态 Ready 区分「连接成功」与「全部频道就绪」，避免业务在自动订阅完成前误判可用。
+- 已知局限：`consumer` 子命令当前无 HTTP 服务，`Ready()` 仅用于日志与可观测性，暂不暴露 `/readyz`；PUB/SUB 无确认语义，Handler 错误只记录日志不重试（与原行为一致）；端到端联调需真实 Centrifugo 环境，CI 只覆盖分发与状态机单测。

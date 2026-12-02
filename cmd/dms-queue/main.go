@@ -331,7 +331,13 @@ func runConsumer(cfg config.Config, logger port.Logger, registry *task.Registry)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	consumer := centrifugoadapter.NewConsumer(cfg.Centrifugo, enqueueTask, logger)
+	consumer := centrifugoadapter.NewConsumer(cfg.Centrifugo, logger)
+	// 为每个期望自动订阅的频道注册 Handler；当前设备消息汇总频道统一由 deviceMessageHandler 处理。
+	// 新增频道时，先定义其任务契约（Domain 任务类型 + Payload + Worker Handler），再在此注册对应 Handler。
+	deviceHandler := centrifugoadapter.NewDeviceMessageHandler(enqueueTask, logger)
+	for _, channel := range cfg.Centrifugo.Channels {
+		consumer.RegisterHandler(channel, deviceHandler)
+	}
 	if err := consumer.Run(ctx); err != nil {
 		return fmt.Errorf("run centrifugo consumer: %w", err)
 	}

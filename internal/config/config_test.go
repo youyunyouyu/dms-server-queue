@@ -26,6 +26,19 @@ const mysqlSection = `mysql:
   cleanup_batch_size: 1000
 `
 
+// centrifugoSection 是 Centrifugo Consumer 的测试基线；覆盖自动订阅频道列表与重连配置。
+const centrifugoSection = `centrifugo:
+  enabled: true
+  endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
+  channels:
+    - "$device:events"
+  token: "secret-connection-token"
+  reconnect:
+    enabled: true
+    initial_delay: 1s
+    max_delay: 30s
+`
+
 // validYAML 是测试基线配置，各用例只替换需要验证的字段。
 // email 和 http_outbound 节是 Epic 4 新增的出站配置，parseEmailConfig 要求 host + from_addr 必填。
 // mysql 节是任务历史旁路配置，缺失时历史禁用但不影响 Load。
@@ -497,5 +510,106 @@ func TestLoadMySQLCleanupValues(t *testing.T) {
 	}
 	if cfg.MySQL.CleanupBatchSize != 200 {
 		t.Fatalf("MySQL.CleanupBatchSize = %d, want 200", cfg.MySQL.CleanupBatchSize)
+	}
+}
+
+// TestLoadCentrifugoChannelsDefault 确保 channels 省略时回退默认汇总频道。
+func TestLoadCentrifugoChannelsDefault(t *testing.T) {
+	content := validYAML + `
+centrifugo:
+  enabled: true
+  endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
+  token: "tok"
+`
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Centrifugo.Enabled {
+		t.Fatal("Centrifugo.Enabled = false, want true")
+	}
+	if len(cfg.Centrifugo.Channels) != 1 || cfg.Centrifugo.Channels[0] != "$device:events" {
+		t.Fatalf("Centrifugo.Channels = %v, want [\"$device:events\"]", cfg.Centrifugo.Channels)
+	}
+}
+
+// TestLoadCentrifugoChannelsCustomAndDedup 确保自定义频道列表去空串、去重并保持顺序。
+func TestLoadCentrifugoChannelsCustomAndDedup(t *testing.T) {
+	content := validYAML + `
+centrifugo:
+  enabled: true
+  endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
+  channels:
+    - "  "
+    - "$device:events"
+    - "$device:events"
+    - "$device:status"
+  token: "tok"
+`
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	want := []string{"$device:events", "$device:status"}
+	if len(cfg.Centrifugo.Channels) != len(want) {
+		t.Fatalf("Centrifugo.Channels = %v, want %v", cfg.Centrifugo.Channels, want)
+	}
+	for i, ch := range want {
+		if cfg.Centrifugo.Channels[i] != ch {
+			t.Fatalf("Centrifugo.Channels[%d] = %q, want %q (full=%v)", i, cfg.Centrifugo.Channels[i], ch, cfg.Centrifugo.Channels)
+		}
+	}
+}
+
+// TestLoadCentrifugoDisabled 确保 enabled=false 时 Consumer 禁用且不校验 endpoint。
+func TestLoadCentrifugoDisabled(t *testing.T) {
+	content := validYAML + `
+centrifugo:
+  enabled: false
+`
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Centrifugo.Enabled {
+		t.Fatal("Centrifugo.Enabled = true, want false")
+	}
+}
+
+// TestLoadCentrifugoMissingEndpoint 确保启用时 endpoint 必填。
+func TestLoadCentrifugoMissingEndpoint(t *testing.T) {
+	content := validYAML + `
+centrifugo:
+  enabled: true
+  token: "tok"
+`
+
+	_, err := Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error for missing endpoint")
+	}
+	if !strings.Contains(err.Error(), "centrifugo.endpoint") {
+		t.Fatalf("Load() error = %q, want it to mention centrifugo.endpoint", err)
+	}
+}
+
+// TestLoadCentrifugoRejectsLegacyFields 锁定破坏性配置变更：旧的 channel / subscription_token
+// 字段在严格模式下必须被拒绝，促使部署配置迁移到 channels + 连接令牌自动订阅。
+func TestLoadCentrifugoRejectsLegacyFields(t *testing.T) {
+	legacyBlocks := []string{
+		"  channel: \"$device:events\"\n",
+		"  subscription_token: \"sub\"\n",
+	}
+
+	for _, block := range legacyBlocks {
+		content := validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n" + block
+
+		_, err := Load(writeConfig(t, content))
+		if err == nil {
+			t.Fatalf("Load() error = nil, want error for legacy block %q", block)
+		}
 	}
 }

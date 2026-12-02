@@ -1,14 +1,14 @@
 worker:
-	go run ./cmd/dms-queue worker
+	queue.exe worker
 
 consumer:
-	go run ./cmd/dms-queue consumer
+	queue.exe consumer
 
 gateway:
-	go run ./cmd/dms-queue gateway
+	queue.exe gateway
 
 enqueue-ping:
-	go run ./cmd/dms-queue enqueue-ping
+	queue.exe enqueue-ping
 
 build:
 	go build -o queue.exe ./cmd/dms-queue

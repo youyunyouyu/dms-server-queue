@@ -127,18 +127,19 @@ type MySQLConfig struct {
 	CleanupBatchSize int
 }
 
-// CentrifugoConfig 描述 Centrifugo Raw Device 汇总频道 Consumer 配置。
+// CentrifugoConfig 描述 Centrifugo Consumer 配置。
 // Enabled 为 false 时 Consumer 不启动，Gateway/Worker 正常运行。
-// Token 属于敏感值，只通过配置文件或 Secret 注入，禁止进入日志。
-// SubscriptionToken 用于订阅私有频道（如 $device:events），同样属于敏感值。
+// Token 是连接令牌（敏感值），其中携带的 channels claim 由 Centrifugo 在连接认证后
+// 自动完成订阅；Consumer 不再主动订阅，也不再使用单独的订阅令牌。
+// Channels 是 Consumer 期望被自动订阅的频道列表，用于 Ready 判定与 Token/配置漂移告警，
+// 应与连接令牌中的 channels 保持一致；空列表默认 ["$device:events"]。
 // Reconnect 控制指数退避重连：InitialDelay 起步，最大 MaxDelay。
 type CentrifugoConfig struct {
-	Enabled           bool
-	Endpoint          string
-	Channel           string
-	Token             string // 连接 token，敏感值，绝不进入日志
-	SubscriptionToken string // 订阅 token，敏感值，绝不进入日志
-	Reconnect         ReconnectConfig
+	Enabled   bool
+	Endpoint  string
+	Channels  []string
+	Token     string // 连接令牌，敏感值，绝不进入日志
+	Reconnect ReconnectConfig
 }
 
 // ReconnectConfig 控制 Consumer 断开重连的指数退避参数。
@@ -265,14 +266,11 @@ type fileConfig struct {
 // centrifugoFileConfig 对应 configs/config.yaml 的 centrifugo 节。
 // 使用指针承载：整节缺失 → Enabled=false；节存在但字段缺失按默认值填充。
 type centrifugoFileConfig struct {
-	Enabled  bool   `yaml:"enabled"`
-	Endpoint string `yaml:"endpoint"`
-	Channel  string `yaml:"channel"`
-	Token    string `yaml:"token"`
-	// SubscriptionToken 订阅 token：Centrifugo 端开启频道 token 校验时必填，
-	// 否则订阅私有频道会被服务端拒绝。
-	SubscriptionToken string `yaml:"subscription_token"`
-	Reconnect         struct {
+	Enabled  bool     `yaml:"enabled"`
+	Endpoint string   `yaml:"endpoint"`
+	Channels []string `yaml:"channels"`
+	Token    string   `yaml:"token"`
+	Reconnect struct {
 		Enabled      bool   `yaml:"enabled"`
 		InitialDelay string `yaml:"initial_delay"`
 		MaxDelay     string `yaml:"max_delay"`
@@ -837,8 +835,8 @@ func parseMySQLDuration(raw string, defaultValue time.Duration, key string) (tim
 
 // parseCentrifugoConfig 校验 centrifugo 节并应用默认值。
 // 整节缺失（raw == nil）时返回 Enabled=false 的零值，Consumer 不启动。
-// 节存在且 enabled=true 时，endpoint 必填；channel 空取默认 "$device:events"；
-// reconnect 子节空时默认启用重连并应用初始/最大延迟。
+// 节存在且 enabled=true 时，endpoint 必填；channels 空取默认 ["$device:events"]，
+// 非空时去空串、去重；reconnect 子节空时默认启用重连并应用初始/最大延迟。
 func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) {
 	if raw == nil {
 		return CentrifugoConfig{
@@ -848,7 +846,7 @@ func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) 
 
 	enabled := raw.Enabled
 	if !enabled {
-		// 节存在但 enabled=false → 禁用，不校验 endpoint/channel
+		// 节存在但 enabled=false → 禁用，不校验 endpoint/channels
 		return CentrifugoConfig{
 			Enabled:   false,
 			Reconnect: ReconnectConfig{Enabled: true, InitialDelay: defaultCentrifugoReconnectInitialDelay, MaxDelay: defaultCentrifugoReconnectMaxDelay},
@@ -860,13 +858,9 @@ func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) 
 		return CentrifugoConfig{}, fmt.Errorf("centrifugo.endpoint must not be empty when centrifugo.enabled=true")
 	}
 
-	channel := strings.TrimSpace(raw.Channel)
-	if channel == "" {
-		channel = defaultCentrifugoChannel
-	}
+	channels := normalizeChannels(raw.Channels)
 
 	token := raw.Token
-	subscriptionToken := raw.SubscriptionToken
 
 	// 重连配置：空时默认启用 + 默认延迟
 	reconnectEnabled := raw.Reconnect.Enabled || (strings.TrimSpace(raw.Reconnect.InitialDelay) == "" && strings.TrimSpace(raw.Reconnect.MaxDelay) == "")
@@ -900,17 +894,37 @@ func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) 
 	}
 
 	return CentrifugoConfig{
-		Enabled:           true,
-		Endpoint:          endpoint,
-		Channel:           channel,
-		Token:             token,             // 连接 token，敏感值，日志层负责脱敏
-		SubscriptionToken: subscriptionToken, // 订阅 token，敏感值，日志层负责脱敏
+		Enabled:  true,
+		Endpoint: endpoint,
+		Channels: channels,
+		Token:    token, // 连接令牌，敏感值，日志层负责脱敏
 		Reconnect: ReconnectConfig{
 			Enabled:      reconnectEnabled,
 			InitialDelay: initialDelay,
 			MaxDelay:     maxDelay,
 		},
 	}, nil
+}
+
+// normalizeChannels 规整 centrifugo.channels 列表：去空串、去重；结果为空时回退默认汇总频道。
+func normalizeChannels(raw []string) []string {
+	seen := make(map[string]struct{}, len(raw))
+	result := make([]string, 0, len(raw))
+	for _, ch := range raw {
+		trimmed := strings.TrimSpace(ch)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		result = append(result, trimmed)
+	}
+	if len(result) == 0 {
+		return []string{defaultCentrifugoChannel}
+	}
+	return result
 }
 
 // parseDeviceMessageConfig 校验 device_message 节并应用默认值。
