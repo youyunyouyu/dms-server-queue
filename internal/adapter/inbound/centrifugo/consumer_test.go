@@ -79,7 +79,7 @@ type fakeHandler struct {
 	err   error
 }
 
-func (f *fakeHandler) Handle(_ context.Context, data []byte) error {
+func (f *fakeHandler) Handle(_ context.Context, channel string, data []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, data)
@@ -254,7 +254,7 @@ func TestDeviceMessageHandlerEnqueuesValidEnvelope(t *testing.T) {
 	enqueue := usecase.NewEnqueueTask(pub, task.NewRegistry(), nil)
 	h := NewDeviceMessageHandler(enqueue, nopLogger{})
 
-	if err := h.Handle(context.Background(), []byte(validEnvelopeJSON)); err != nil {
+	if err := h.Handle(context.Background(), "", []byte(validEnvelopeJSON)); err != nil {
 		t.Fatalf("Handle() error = %v, want nil", err)
 	}
 
@@ -283,7 +283,7 @@ func TestDeviceMessageHandlerRejectsInvalidEnvelope(t *testing.T) {
 
 	// 缺少 event_id → 校验失败，不应投递
 	raw := []byte(`{"connection_id":"conn-abc","device_id":"394","message_type":1,"payload":{"x":1}}`)
-	if err := h.Handle(context.Background(), raw); err == nil {
+	if err := h.Handle(context.Background(), "", raw); err == nil {
 		t.Fatal("Handle() error = nil, want non-nil for invalid envelope")
 	}
 	if _, ok := pub.lastRequest(); ok {
