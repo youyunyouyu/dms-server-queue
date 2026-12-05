@@ -19,6 +19,7 @@ import (
 	httpadapter "dms-server-queue/internal/adapter/inbound/http"
 	"dms-server-queue/internal/adapter/inbound/worker"
 	asynqadapter "dms-server-queue/internal/adapter/outbound/asynq"
+	centrifugooutbound "dms-server-queue/internal/adapter/outbound/centrifugo"
 	httpclientadapter "dms-server-queue/internal/adapter/outbound/httpclient"
 	mysqladapter "dms-server-queue/internal/adapter/outbound/mysql"
 	redisadapter "dms-server-queue/internal/adapter/outbound/redis"
@@ -302,7 +303,13 @@ func newCorrelationID() (string, error) {
 }
 
 // runConsumer 启动 Centrifugo Raw Device 汇总频道 Consumer。
-// 依赖：Centrifugo Consumer 配置（centrifugo）+ Redis（用于 EnqueueTask 幂等）。
+//
+// 支持两种设备消息处理模式（由 config.DeviceMessage.Mode 控制）：
+//   - queue（默认）：Consumer → EnqueueTask → Asynq → Worker 异步消费 → PHP API
+//   - direct：Consumer → 同步调 PHP API → 推送 Centrifugo Publish 到结果频道（跳过 Asynq）
+//
+// 依赖：Centrifugo Consumer 配置（centrifugo）+ Redis。
+// direct 模式额外依赖：device_message 完整配置 + centrifugo.publish 配置 + PHP endpoint。
 // 配置中 centrifugo.enabled=false 时 Consumer 不启动、进程直接退出（退出码 0）。
 func runConsumer(cfg config.Config, logger port.Logger, registry *task.Registry) error {
 	if !cfg.Centrifugo.Enabled {
@@ -310,7 +317,11 @@ func runConsumer(cfg config.Config, logger port.Logger, registry *task.Registry)
 		return nil
 	}
 
-	// Redis 客户端供 EnqueueTask IdempotencyStore 共享
+	logger.Info("centrifugo consumer starting",
+		port.F("device_message_mode", cfg.DeviceMessage.Mode),
+	)
+
+	// Redis 客户端：queue 模式给 IdempotencyStore，direct 模式给 BusinessIdempotency。
 	redisClient := redisadapter.NewClient(cfg.Redis.Addr, cfg.Redis.Username, cfg.Redis.Password, cfg.Redis.DB)
 	defer func() {
 		if err := redisClient.Close(); err != nil {
@@ -318,23 +329,65 @@ func runConsumer(cfg config.Config, logger port.Logger, registry *task.Registry)
 		}
 	}()
 
-	publisher := asynqadapter.NewClient(cfg.Redis, registry)
-	defer func() {
-		if err := publisher.Close(); err != nil {
-			logger.Warn("close asynq client failed", port.F("error", err))
-		}
-	}()
+	var deviceHandler centrifugoadapter.Handler
 
-	idempotencyStore := redisadapter.NewIdempotencyStore(redisClient, cfg.Gateway.Idempotency.TTL)
-	enqueueTask := usecase.NewEnqueueTask(publisher, registry, idempotencyStore)
+	switch cfg.DeviceMessage.Mode {
+	case "direct":
+		// Direct 模式：Consumer 直接同步调 PHP API 后推送 Centrifugo。
+		// 需要完整的 device_message + centrifugo.publish + php_endpoint 配置。
+		if cfg.DeviceMessage.PHPEndpoint == "" {
+			return fmt.Errorf("consumer direct mode requires device_message.php_endpoint")
+		}
+		if cfg.Centrifugo.Publish.HTTPEndpoint == "" || cfg.Centrifugo.Publish.APIKey == "" {
+			return fmt.Errorf("consumer direct mode requires centrifugo.publish.http_endpoint and api_key")
+		}
+
+		httpClient := httpclientadapter.NewClient(cfg.DeviceMessage.PHPTTimeout)
+		bizIdempotency := redisadapter.NewBusinessIdempotencyStore(redisClient)
+		cfPublisher := centrifugooutbound.NewPublisher(
+			cfg.Centrifugo.Publish.HTTPEndpoint,
+			cfg.Centrifugo.Publish.APIKey,
+			cfg.Centrifugo.Publish.Timeout,
+		)
+
+		deviceHandler = centrifugoadapter.NewDeviceMessageHandlerDirect(
+			httpClient,
+			bizIdempotency,
+			cfg.DeviceMessage.BizIdempotencyTTL,
+			cfg.DeviceMessage.PHPEndpoint,
+			cfg.DeviceMessage.PHPPath,
+			cfg.DeviceMessage.PHPTTimeout,
+			cfPublisher,
+			cfg.DeviceMessage.DirectConcurrency,
+			logger,
+		)
+
+		logger.Info("centrifugo consumer direct mode configured",
+			port.F("php_endpoint", cfg.DeviceMessage.PHPEndpoint+cfg.DeviceMessage.PHPPath),
+			port.F("publish_http_endpoint", cfg.Centrifugo.Publish.HTTPEndpoint),
+			port.F("publish_channel_pattern", "$connection:{connection_id}:response"),
+			port.F("direct_concurrency", cfg.DeviceMessage.DirectConcurrency),
+		)
+
+	default: // "queue"
+		// Queue 模式（默认）：EnqueueTask → Asynq → Worker。
+		publisher := asynqadapter.NewClient(cfg.Redis, registry)
+		defer func() {
+			if err := publisher.Close(); err != nil {
+				logger.Warn("close asynq client failed", port.F("error", err))
+			}
+		}()
+
+		idempotencyStore := redisadapter.NewIdempotencyStore(redisClient, cfg.Gateway.Idempotency.TTL)
+		enqueueTask := usecase.NewEnqueueTask(publisher, registry, idempotencyStore)
+
+		deviceHandler = centrifugoadapter.NewDeviceMessageHandler(enqueueTask, logger)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	consumer := centrifugoadapter.NewConsumer(cfg.Centrifugo, logger)
-	// 为每个期望自动订阅的频道注册 Handler；当前设备消息汇总频道统一由 deviceMessageHandler 处理。
-	// 新增频道时，先定义其任务契约（Domain 任务类型 + Payload + Worker Handler），再在此注册对应 Handler。
-	deviceHandler := centrifugoadapter.NewDeviceMessageHandler(enqueueTask, logger)
 	for _, channel := range cfg.Centrifugo.Channels {
 		consumer.RegisterHandler(channel, deviceHandler)
 	}

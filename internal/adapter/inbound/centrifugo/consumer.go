@@ -253,7 +253,7 @@ func (c *Consumer) dispatch(ctx context.Context, channel string, data []byte) {
 	}
 
 	// Handler 已记录 event_id / device_id 等详尽日志；error 仅用于测试与未来扩展。
-	_ = handler.Handle(ctx, data)
+	_ = handler.Handle(ctx, channel, data)
 }
 
 // allExpectedSubscribedLocked 判定配置期望的所有频道是否均已订阅成功。

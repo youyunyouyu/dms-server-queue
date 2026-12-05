@@ -613,3 +613,170 @@ func TestLoadCentrifugoRejectsLegacyFields(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadDeviceMessageModeDefaults 确保 mode 默认 queue。
+func TestLoadDeviceMessageModeDefaults(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.Mode != "queue" {
+		t.Fatalf("DeviceMessage.Mode = %q, want \"queue\"", cfg.DeviceMessage.Mode)
+	}
+}
+
+// TestLoadDeviceMessageModeDirect 确保 device_message.mode="direct" 被正确解析。
+func TestLoadDeviceMessageModeDirect(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  mode: \"direct\"\n  php_endpoint: \"http://dms-server.example.internal:9000\"\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.Mode != "direct" {
+		t.Fatalf("DeviceMessage.Mode = %q, want \"direct\"", cfg.DeviceMessage.Mode)
+	}
+}
+
+// TestLoadDeviceMessageModeCaseInsensitive 确保 mode 值大小写不敏感。
+func TestLoadDeviceMessageModeCaseInsensitive(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  mode: \"DIRECT\"\n  php_endpoint: \"http://dms-server.example.internal:9000\"\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.Mode != "direct" {
+		t.Fatalf("DeviceMessage.Mode = %q, want \"direct\" (lowercased)", cfg.DeviceMessage.Mode)
+	}
+}
+
+// TestLoadDeviceMessageModeRejectsInvalid 确保非法 mode 值启动失败。
+func TestLoadDeviceMessageModeRejectsInvalid(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  mode: \"unknown\"\n  php_endpoint: \"http://dms-server.example.internal:9000\"\n"
+
+	_, err := Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error for invalid device_message.mode")
+	}
+	if !strings.Contains(err.Error(), "device_message.mode") {
+		t.Fatalf("Load() error = %v, want to mention device_message.mode", err)
+	}
+}
+
+// TestLoadCentrifugoPublishAllEmpty 确保 publish 子节全部为空（enabled=true 但无 publish 节）时，
+// Publish.HTTPEndpoint 和 APIKey 为空、Timeout 为默认 5s。
+func TestLoadCentrifugoPublishAllEmpty(t *testing.T) {
+	content := validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Centrifugo.Publish.HTTPEndpoint != "" {
+		t.Fatalf("Publish.HTTPEndpoint = %q, want empty", cfg.Centrifugo.Publish.HTTPEndpoint)
+	}
+	if cfg.Centrifugo.Publish.APIKey != "" {
+		t.Fatalf("Publish.APIKey should be empty")
+	}
+	// Timeout 应有默认值
+	if cfg.Centrifugo.Publish.Timeout != defaultCentrifugoPublishTimeout {
+		t.Fatalf("Publish.Timeout = %v, want %v (default)", cfg.Centrifugo.Publish.Timeout, defaultCentrifugoPublishTimeout)
+	}
+}
+
+// TestLoadCentrifugoPublishPartialRejects 确保 publish 子节只配一半时启动失败。
+func TestLoadCentrifugoPublishPartialRejects(t *testing.T) {
+	// 只配 endpoint 不配 api_key
+	content := validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n  publish:\n    http_endpoint: \"http://cf:8000\"\n"
+	_, err := Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error when publish has endpoint but no api_key")
+	}
+
+	// 只配 api_key 不配 endpoint
+	content = validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n  publish:\n    api_key: \"secret\"\n"
+	_, err = Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error when publish has api_key but no endpoint")
+	}
+}
+
+// TestLoadCentrifugoPublishFull 确保完整 publish 配置被正确解析。
+func TestLoadCentrifugoPublishFull(t *testing.T) {
+	content := validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n  publish:\n    http_endpoint: \"http://cf:8000\"\n    api_key: \"admin-key\"\n    timeout: 10s\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Centrifugo.Publish.HTTPEndpoint != "http://cf:8000" {
+		t.Fatalf("Publish.HTTPEndpoint = %q, want http://cf:8000", cfg.Centrifugo.Publish.HTTPEndpoint)
+	}
+	if cfg.Centrifugo.Publish.APIKey != "admin-key" {
+		t.Fatalf("Publish.APIKey = %q, want admin-key", cfg.Centrifugo.Publish.APIKey)
+	}
+	if cfg.Centrifugo.Publish.Timeout != 10*time.Second {
+		t.Fatalf("Publish.Timeout = %v, want 10s", cfg.Centrifugo.Publish.Timeout)
+	}
+}
+
+// TestLoadCentrifugoPublishDefaultTimeout 确保 publish.timeout 为空时取默认 5s。
+func TestLoadCentrifugoPublishDefaultTimeout(t *testing.T) {
+	content := validYAML + "\ncentrifugo:\n  enabled: true\n  endpoint: \"ws://x\"\n  token: \"tok\"\n  publish:\n    http_endpoint: \"http://cf:8000\"\n    api_key: \"admin-key\"\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Centrifugo.Publish.Timeout != defaultCentrifugoPublishTimeout {
+		t.Fatalf("Publish.Timeout = %v, want %v (default)", cfg.Centrifugo.Publish.Timeout, defaultCentrifugoPublishTimeout)
+	}
+}
+
+// TestLoadDeviceMessageDirectConcurrencyDefault 确保 direct_concurrency 缺失时默认为 100。
+func TestLoadDeviceMessageDirectConcurrencyDefault(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validYAML))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.DirectConcurrency != 100 {
+		t.Fatalf("DirectConcurrency = %d, want 100 (default)", cfg.DeviceMessage.DirectConcurrency)
+	}
+}
+
+// TestLoadDeviceMessageDirectConcurrencyZeroUsesDefault 确保 direct_concurrency=0 时退化为默认 100。
+func TestLoadDeviceMessageDirectConcurrencyZeroUsesDefault(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  direct_concurrency: 0\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.DirectConcurrency != 100 {
+		t.Fatalf("DirectConcurrency = %d, want 100 (default on zero)", cfg.DeviceMessage.DirectConcurrency)
+	}
+}
+
+// TestLoadDeviceMessageDirectConcurrencyCustom 确保自定义 direct_concurrency 被正确解析。
+func TestLoadDeviceMessageDirectConcurrencyCustom(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  direct_concurrency: 50\n"
+
+	cfg, err := Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeviceMessage.DirectConcurrency != 50 {
+		t.Fatalf("DirectConcurrency = %d, want 50", cfg.DeviceMessage.DirectConcurrency)
+	}
+}
+
+// TestLoadDeviceMessageDirectConcurrencyTooLarge 确保 direct_concurrency 超过 10000 时拒绝。
+func TestLoadDeviceMessageDirectConcurrencyTooLarge(t *testing.T) {
+	content := validYAML + "\ndevice_message:\n  direct_concurrency: 10001\n"
+
+	_, err := Load(writeConfig(t, content))
+	if err == nil {
+		t.Fatal("Load() error = nil, want error for direct_concurrency > 10000")
+	}
+}

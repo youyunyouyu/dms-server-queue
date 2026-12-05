@@ -9,6 +9,8 @@ import (
 	"fmt"
 
 	"dms-server-queue/internal/domain/task"
+
+	"github.com/google/uuid"
 )
 
 // Envelope 是 Centrifugo Raw Device 汇总频道发布的消息结构。
@@ -27,6 +29,17 @@ type Envelope struct {
 	DeviceID     string          `json:"device_id"`
 	MessageType  int             `json:"message_type"`
 	Payload      json.RawMessage `json:"payload"`
+	Success      *bool           `json:"success,omitempty"`
+}
+
+// newEventID generates the server side event id for an authenticated upstream
+// message. Device supplied identifiers are never trusted.
+func newEventID() (string, error) {
+	id, err := uuid.NewV7()
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
 }
 
 // ParseEnvelope 从 Centrifugo 收到的原始字节中解析 Envelope。

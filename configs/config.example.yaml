@@ -131,10 +131,28 @@ centrifugo:
     enabled: true
     initial_delay: 1s
     max_delay: 30s
+  # publish 子节 — Centrifugo HTTP API Publish 配置（仅 consumer direct 模式需要）。
+  # 用于 Consumer direct 模式下将 PHP 处理结果推送到指定频道。
+  # http_endpoint + api_key 同时为空时 Publish 保持零值（queue 模式不使用）。
+  publish:
+    # Centrifugo HTTP API 基础地址，如 "http://centrifugo.example.internal:8000"。
+    # direct 模式必填。
+    http_endpoint: "http://centrifugo.example.internal:8000"
+    # Centrifugo Admin API Key（敏感值，不入日志）。direct 模式必填。
+    api_key: "${CENTRIFUGO_ADMIN_API_KEY}"
+    # Publish HTTP 超时，默认 5s。
+    timeout: 5s
 
 # device_message 节 — device:message 任务的 PHP 内部 API 调用配置。
 # PHP endpoint + path 固定来自配置，不从 payload 读取（SSRF 防护）。
+#
+# mode 控制 Consumer 处理方式：
+#   queue（默认）：Consumer → Asynq → Worker → PHP API（异步，可靠）
+#   direct：       Consumer → 同步调 PHP API → Centrifugo Publish（低延迟，尽力而为）
+#   切换模式后需重启 Consumer 进程。
 device_message:
+  # Consumer 处理模式：queue（默认）或 direct。
+  mode: "queue"
   # PHP dms-server 内部 API 基础地址，如 "http://php.example.internal:9000"。
   php_endpoint: "http://dms-server.example.internal:9000"
   # PHP 内部 API 路径，默认 /internal/device/messages。
@@ -143,3 +161,8 @@ device_message:
   php_timeout: 10s
   # 业务幂等 TTL，event_id 去重窗口，默认 24h。
   biz_idempotency_ttl: 24h
+  # direct 模式推送频道按 connection_id 动态拼接 "$connection:{connection_id}:response"，
+  # 每条 Centrifugo 连接有独立的响应频道，无需配置。
+  # direct 模式下同时运行的 goroutine 数量上限，防止高消息速率下 goroutine 爆炸。
+  # 默认 100；PHP 调用是 I/O 密集型，过高会压垮 PHP 服务或 Consumer 自身内存。
+  direct_concurrency: 100

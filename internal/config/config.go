@@ -134,12 +134,14 @@ type MySQLConfig struct {
 // Channels 是 Consumer 期望被自动订阅的频道列表，用于 Ready 判定与 Token/配置漂移告警，
 // 应与连接令牌中的 channels 保持一致；空列表默认 ["$device:events"]。
 // Reconnect 控制指数退避重连：InitialDelay 起步，最大 MaxDelay。
+// Publish 是 Centrifugo HTTP API Publish 配置，用于 direct 模式下推送 PHP 处理结果。
 type CentrifugoConfig struct {
 	Enabled   bool
 	Endpoint  string
 	Channels  []string
 	Token     string // 连接令牌，敏感值，绝不进入日志
 	Reconnect ReconnectConfig
+	Publish   CentrifugoPublishConfig // Centrifugo HTTP API Publish（direct 模式需要）
 }
 
 // ReconnectConfig 控制 Consumer 断开重连的指数退避参数。
@@ -149,13 +151,32 @@ type ReconnectConfig struct {
 	MaxDelay     time.Duration
 }
 
+// CentrifugoPublishConfig 描述 Centrifugo HTTP API Publish 配置。
+// HTTPEndpoint 是 Centrifugo HTTP API 基础地址（如 "http://centrifugo:8000"），
+// APIKey 是 Admin API Key（敏感值，绝不进入日志）。
+// 整节缺失或所有字段为空时 Publish 保持零值——Consumer 启动时检查 Direct 模式下的完整性。
+type CentrifugoPublishConfig struct {
+	HTTPEndpoint string
+	APIKey       string // Admin API Key，敏感值，绝不进入日志
+	Timeout      time.Duration
+}
+
 // DeviceMessageConfig 描述 device:message 任务的 PHP 内部 API 调用与幂等配置。
 // PHP Endpoint + Path 固定来自配置，不从 payload 读取（SSRF 防护）。
+// Mode 控制 Consumer 处理方式："queue"（默认，投 Asynq 由 Worker 消费）或 "direct"
+// （Consumer 直接同步调 PHP API 后推送 Centrifugo，跳过 Asynq）。
+// DirectConcurrency 限制 direct 模式下同时运行的 goroutine 数量（PHP 调用有 I/O，
+// 并发过高会压垮 PHP 或 Consumer；过低则吞吐不足），默认 100。
+//
+// direct 模式推送频道名按 Envelope.ConnectionID 动态拼接：
+// "$connection:{connection_id}:response"——每条连接有独立响应频道，无需配置。
 type DeviceMessageConfig struct {
 	PHPEndpoint       string
 	PHPPath           string
 	PHPTTimeout       time.Duration
 	BizIdempotencyTTL time.Duration
+	Mode              string // "queue" (默认) | "direct"
+	DirectConcurrency int    // direct 模式下的最大并发 goroutine 数，默认 100
 }
 
 // 任务历史库默认值：端口 3306、连接池 10/5、连接寿命 1h、单次写入超时 2s；
@@ -171,18 +192,23 @@ const (
 	defaultMySQLCleanupBatchSize = 1000
 )
 
-// Centrifugo Consumer 默认值：初始重连延迟 1s、最大重连延迟 30s。
+// Centrifugo Consumer 默认值：初始重连延迟 1s、最大重连延迟 30s；Publish timeout 5s。
 const (
 	defaultCentrifugoReconnectInitialDelay = 1 * time.Second
 	defaultCentrifugoReconnectMaxDelay     = 30 * time.Second
 	defaultCentrifugoChannel               = "$device:events"
+	defaultCentrifugoPublishTimeout        = 5 * time.Second
 )
 
-// device:message 默认值：PHP 调用超时 10s、业务幂等 TTL 24h。
+// device:message 默认值：PHP 调用超时 10s、业务幂等 TTL 24h；mode 默认 queue；
+// direct 模式最大并发 goroutine 数默认 100。
+// direct 模式推送频道按 connection_id 动态拼接 "$connection:{id}:response"，无需配置。
 const (
-	defaultDeviceMessagePHPTTimeout = 10 * time.Second
-	defaultDeviceMessageBizIdempTTL = 24 * time.Hour
-	defaultDeviceMessagePHPPath     = "/internal/device/messages"
+	defaultDeviceMessagePHPTTimeout       = 10 * time.Second
+	defaultDeviceMessageBizIdempTTL       = 24 * time.Hour
+	defaultDeviceMessagePHPPath           = "/internal/device/messages"
+	defaultDeviceMessageMode              = "queue"
+	defaultDeviceMessageDirectConcurrency = 100
 )
 
 // mysqlFileConfig 对应 configs/config.yaml 的 mysql 节。
@@ -266,24 +292,33 @@ type fileConfig struct {
 // centrifugoFileConfig 对应 configs/config.yaml 的 centrifugo 节。
 // 使用指针承载：整节缺失 → Enabled=false；节存在但字段缺失按默认值填充。
 type centrifugoFileConfig struct {
-	Enabled  bool     `yaml:"enabled"`
-	Endpoint string   `yaml:"endpoint"`
-	Channels []string `yaml:"channels"`
-	Token    string   `yaml:"token"`
+	Enabled   bool     `yaml:"enabled"`
+	Endpoint  string   `yaml:"endpoint"`
+	Channels  []string `yaml:"channels"`
+	Token     string   `yaml:"token"`
 	Reconnect struct {
 		Enabled      bool   `yaml:"enabled"`
 		InitialDelay string `yaml:"initial_delay"`
 		MaxDelay     string `yaml:"max_delay"`
 	} `yaml:"reconnect"`
+	// Publish 是 Centrifugo HTTP API Publish 配置（direct 模式需要）。
+	Publish struct {
+		HTTPEndpoint string `yaml:"http_endpoint"`
+		APIKey       string `yaml:"api_key"`
+		Timeout      string `yaml:"timeout"`
+	} `yaml:"publish"`
 }
 
 // deviceMessageFileConfig 对应 configs/config.yaml 的 device_message 节。
 // 使用指针承载：整节缺失时仍构造默认值（PHPEndpoint 为空 → Handler 装配时告警）。
+// direct 模式推送频道按 connection_id 动态拼接 "$connection:{id}:response"，不在此配置。
 type deviceMessageFileConfig struct {
 	PHPEndpoint       string `yaml:"php_endpoint"`
 	PHPPath           string `yaml:"php_path"`
 	PHPTTimeout       string `yaml:"php_timeout"`
 	BizIdempotencyTTL string `yaml:"biz_idempotency_ttl"`
+	Mode              string `yaml:"mode"`
+	DirectConcurrency int    `yaml:"direct_concurrency"` // direct 模式最大并发 goroutine 数
 }
 
 // Load 读取并校验 YAML 配置文件；路径为空时使用 DefaultPath。
@@ -893,6 +928,12 @@ func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) 
 		return CentrifugoConfig{}, fmt.Errorf("centrifugo.reconnect.max_delay must be >= initial_delay, got max=%v initial=%v", maxDelay, initialDelay)
 	}
 
+	// Publish 子节：整节缺失或全部为空时保持零值（direct 模式启动时检查）。
+	publish, err := parseCentrifugoPublishConfig(raw.Publish)
+	if err != nil {
+		return CentrifugoConfig{}, err
+	}
+
 	return CentrifugoConfig{
 		Enabled:  true,
 		Endpoint: endpoint,
@@ -903,7 +944,54 @@ func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) 
 			InitialDelay: initialDelay,
 			MaxDelay:     maxDelay,
 		},
+		Publish: publish,
 	}, nil
+}
+
+// parseCentrifugoPublishConfig 校验 centrifugo.publish 子节并应用默认值。
+// 整节缺失或所有字段为空时返回零值结构（HTTPEndpoint 为空 → direct 模式启动时检查）。
+// Timeout 默认 5s。
+func parseCentrifugoPublishConfig(raw struct {
+	HTTPEndpoint string `yaml:"http_endpoint"`
+	APIKey       string `yaml:"api_key"`
+	Timeout      string `yaml:"timeout"`
+}) (CentrifugoPublishConfig, error) {
+	cfg := CentrifugoPublishConfig{
+		Timeout: defaultCentrifugoPublishTimeout,
+	}
+
+	endpoint := strings.TrimSpace(raw.HTTPEndpoint)
+	apiKey := raw.APIKey
+
+	// 全部为空 → 返回零值（调用方按 direct 模式检查）
+	if endpoint == "" && apiKey == "" {
+		return cfg, nil
+	}
+
+	// 部分配置 → 校验完整性
+	if endpoint == "" {
+		return CentrifugoPublishConfig{}, fmt.Errorf("centrifugo.publish.http_endpoint must not be empty when publish.api_key is set")
+	}
+	if apiKey == "" {
+		return CentrifugoPublishConfig{}, fmt.Errorf("centrifugo.publish.api_key must not be empty when publish.http_endpoint is set")
+	}
+
+	cfg.HTTPEndpoint = endpoint
+	cfg.APIKey = apiKey
+
+	timeoutStr := strings.TrimSpace(raw.Timeout)
+	if timeoutStr != "" {
+		timeout, err := time.ParseDuration(timeoutStr)
+		if err != nil {
+			return CentrifugoPublishConfig{}, fmt.Errorf("centrifugo.publish.timeout must be a valid duration such as 5s: %w", err)
+		}
+		if timeout <= 0 {
+			return CentrifugoPublishConfig{}, fmt.Errorf("centrifugo.publish.timeout must be positive, got %q", timeoutStr)
+		}
+		cfg.Timeout = timeout
+	}
+
+	return cfg, nil
 }
 
 // normalizeChannels 规整 centrifugo.channels 列表：去空串、去重；结果为空时回退默认汇总频道。
@@ -930,12 +1018,17 @@ func normalizeChannels(raw []string) []string {
 // parseDeviceMessageConfig 校验 device_message 节并应用默认值。
 // 整节缺失或 PHPEndpoint 为空时仍返回零值结构（Handler 装配时检查并告警）。
 // PHPTTimeout 默认 10s，PHPPath 默认 /internal/device/messages，BizIdempotencyTTL 默认 24h。
+// Mode 默认 "queue"，仅接受 "queue" 或 "direct"；非法值启动失败。
+// DirectConcurrency 默认 100。
+// direct 模式推送频道按 connection_id 动态拼接 "$connection:{id}:response"，不在此配置。
 func parseDeviceMessageConfig(raw *deviceMessageFileConfig) (DeviceMessageConfig, error) {
 	cfg := DeviceMessageConfig{
 		PHPEndpoint:       "",
 		PHPPath:           defaultDeviceMessagePHPPath,
 		PHPTTimeout:       defaultDeviceMessagePHPTTimeout,
 		BizIdempotencyTTL: defaultDeviceMessageBizIdempTTL,
+		Mode:              defaultDeviceMessageMode,
+		DirectConcurrency: defaultDeviceMessageDirectConcurrency,
 	}
 
 	if raw == nil {
@@ -972,6 +1065,26 @@ func parseDeviceMessageConfig(raw *deviceMessageFileConfig) (DeviceMessageConfig
 		}
 		cfg.BizIdempotencyTTL = idempTTL
 	}
+
+	// Mode 校验：仅接受 "queue" 或 "direct"
+	mode := strings.TrimSpace(strings.ToLower(raw.Mode))
+	if mode != "" {
+		if mode != "queue" && mode != "direct" {
+			return DeviceMessageConfig{}, fmt.Errorf("device_message.mode must be either \"queue\" or \"direct\", got %q", raw.Mode)
+		}
+		cfg.Mode = mode
+	}
+
+	// DirectConcurrency：direct 模式最大并发 goroutine 数，默认 100。
+	// queue 模式不使用该值，但仍解析以便 direct 模式切换时无需重启修改配置。
+	directConcurrency := raw.DirectConcurrency
+	if directConcurrency <= 0 {
+		directConcurrency = defaultDeviceMessageDirectConcurrency
+	}
+	if directConcurrency > 10000 {
+		return DeviceMessageConfig{}, fmt.Errorf("device_message.direct_concurrency must be <= 10000, got %d", directConcurrency)
+	}
+	cfg.DirectConcurrency = directConcurrency
 
 	return cfg, nil
 }
