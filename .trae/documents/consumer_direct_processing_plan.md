@@ -5,7 +5,7 @@
 ### 当前架构
 
 ```
-设备 → Centrifugo ($device:events)
+设备 → Centrifugo ($device:event)
   → centrifugo.Consumer (WebSocket)
     → deviceMessageHandler.Handle()
       ├─ ParseEnvelope + Validate

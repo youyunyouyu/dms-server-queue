@@ -14,7 +14,7 @@
 
 ### 1.2 目标（dms-server-queue 端）
 
-1. **新增 Centrifugo Consumer**：独立监听 `$device:events` 汇总频道，接收设备业务消息
+1. **新增 Centrifugo Consumer**：独立监听 `$device:event` 汇总频道，接收设备业务消息
 2. **新增 `device:message` 任务类型**：注册到 Asynq，复用现有任务投递机制
 3. **新增 DeviceMessageHandler**：Worker 消费 `device:message` 后调用 PHP 内部 HTTP API 完成业务处理
 4. **全链路幂等**：以 `event_id` 为幂等键，覆盖 Gateway 入队层和 PHP 业务层
@@ -50,7 +50,7 @@
 
 ```mermaid
 flowchart LR
-    C[Centrifugo<br/>$device:events] --> W[Consumer WebSocket]
+    C[Centrifugo<br/>$device:event] --> W[Consumer WebSocket]
     W --> P[Envelope 解析校验]
     P --> E[EnqueueTask UseCase]
     E --> R[(Redis)]
@@ -64,7 +64,7 @@ flowchart LR
 Consumer 作为独立 goroutine 运行，与 Gateway、Worker 并行：
 
 ```text
-启动 → 连接 Centrifugo → 订阅 $device:events → 循环收消息
+启动 → 连接 Centrifugo → 订阅 $device:event → 循环收消息
                                               ↓
          收到消息 → 解析 Envelope → 校验 → EnqueueTask → 记录结果
                                               ↓
@@ -96,7 +96,7 @@ Centrifugo Adapter → Application Handler → Application Port → Outbound Ada
 |---|---|---|
 | FC-1 | 建立 WebSocket 连接到配置的 Centrifugo endpoint | rule |
 | FC-2 | 使用配置的 token 完成服务端认证 | rule |
-| FC-3 | 订阅固定频道 `$device:events` | rule |
+| FC-3 | 订阅固定频道 `$device:event` | rule |
 | FC-4 | 连接断开后指数退避重连（initial=1s, max=30s） | rule |
 | FC-5 | 重连成功后自动重新订阅 | rule |
 | FC-6 | 收到消息后解析 JSON，提取 event_id/device_id/connection_id/message_type/payload | rule |
@@ -159,7 +159,7 @@ Centrifugo Adapter → Application Handler → Application Port → Outbound Ada
 
 | AC | 类型 | 描述 |
 |---|---|---|
-| AC-1 | rule | Consumer 连接 Centrifugo、订阅 `$device:events`、接收消息并成功入队 Asynq `device:message` 队列 |
+| AC-1 | rule | Consumer 连接 Centrifugo、订阅 `$device:event`、接收消息并成功入队 Asynq `device:message` 队列 |
 | AC-2 | rule | Consumer 断开后自动重连、重新订阅、恢复正常收消息 |
 | AC-3 | rule | `device:message` 任务被 Worker 消费、DeviceMessageHandler 调用 PHP 内部 API |
 | AC-4 | rule | 同一 event_id 重复投递不产生重复业务副作用（幂等验证） |
@@ -194,7 +194,7 @@ Centrifugo Adapter → Application Handler → Application Port → Outbound Ada
 
 ### 5.2 假设
 
-1. Centrifugo 项目端已完成 `$device:events` 汇总频道的双发布改造（不在本仓库实现）
+1. Centrifugo 项目端已完成 `$device:event` 汇总频道的双发布改造（不在本仓库实现）
 2. Centrifugo Consumer 身份认证使用配置的固定 token（服务端凭证）
 3. PHP `dms-server` 内部接口 `POST /internal/device/messages` 已准备好或可以同步部署
 4. 第一阶段单 Consumer 实例运行，不考虑多副本负载均衡

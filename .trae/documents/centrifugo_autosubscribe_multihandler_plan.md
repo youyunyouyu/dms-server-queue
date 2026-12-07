@@ -3,12 +3,12 @@
 ## Repository Research
 
 **当前实现（`internal/adapter/inbound/centrifugo/consumer.go`）：**
-- 单 Consumer 连接 Centrifugo，在 `client.OnConnected` 回调内调用 `client.NewSubscription(cfg.Channel, centrifuge.SubscriptionConfig{Token: cfg.SubscriptionToken})` 再 `sub.Subscribe()` 主动订阅 `$device:events`。
+- 单 Consumer 连接 Centrifugo，在 `client.OnConnected` 回调内调用 `client.NewSubscription(cfg.Channel, centrifuge.SubscriptionConfig{Token: cfg.SubscriptionToken})` 再 `sub.Subscribe()` 主动订阅 `$device:event`。
 - 用 `sub.OnPublication` 收消息 → `handlePublication` 解析 Envelope → 校验 → 构造 `DeviceMessagePayload` → `EnqueueTask` 投递 `device:message`。
 - 断线重连由 centrifuge-go 内置 `MinReconnectDelay`/`MaxReconnectDelay` 承担；`Run` 阻塞在 `<-ctx.Done()`，取消后 `client.Close()` 优雅退出。
 
 **配置（`internal/config/config.go` + `configs/config.example.yaml`）：**
-- `CentrifugoConfig` 含 `Channel string`（默认 `$device:events`）、`Token`（连接 token）、`SubscriptionToken`（订阅 token）。
+- `CentrifugoConfig` 含 `Channel string`（默认 `$device:event`）、`Token`（连接 token）、`SubscriptionToken`（订阅 token）。
 - `Load` 使用 `yaml.KnownFields(true)` **严格模式**：删除/重命名 YAML 字段会导致旧配置加载失败，必须作为部署迁移步骤处理。
 
 **SDK 能力（`github.com/centrifugal/centrifuge-go v0.13.0`，go.mod 当前标 `// indirect`）：**
@@ -18,7 +18,7 @@
 **已有文档：** `.trae/specs/centrifugo-consumer/`（spec/tasks/review）与 `docs/centrifugo.md` 描述的是旧的「主动订阅单频道」方案，对应实现已全部 `completed`。本次是对已落地链路的**订阅模型重构**，不改变 `device:message` 任务契约、Envelope 格式与 Asynq 投递逻辑。
 
 **用户确认的范围：**
-1. 只搭建多 Handler 机制 + 迁移现有 `$device:events`→`device:message` Handler；**不为** `$device:raw`/`$device:status`/`$device:command` 编造业务规则（其任务契约未定义，AGENTS.md §2 禁止编造）。
+1. 只搭建多 Handler 机制 + 迁移现有 `$device:event`→`device:message` Handler；**不为** `$device:raw`/`$device:status`/`$device:command` 编造业务规则（其任务契约未定义，AGENTS.md §2 禁止编造）。
 2. 期望订阅的 channel 由配置显式 `channels` 列表驱动（用于 Ready 判定与漂移告警）。
 
 ## Files and Modules
@@ -26,7 +26,7 @@
 - `internal/adapter/inbound/centrifugo/consumer.go`：重构为「连接生命周期 + 多 Handler 分发器」。新增 `Handler` 接口、`handlers map`、`RegisterHandler`、三态状态机（Connecting/Connected/Ready）、`Ready()` 访问器；删除 `setupSubscription`/`NewSubscription`/`Subscribe`/`SubscriptionToken`；改用 `client.OnPublication` 按 channel 分发、`client.OnSubscribed` 追踪 Ready。
 - `internal/adapter/inbound/centrifugo/handler_device_message.go`（新建）：把现有 `handlePublication` 的 Envelope 解析→校验→构造 `DeviceMessagePayload`→`EnqueueTask` 逻辑抽为 `deviceMessageHandler`，实现 `Handler` 接口，行为与日志字段保持不变。
 - `internal/adapter/inbound/centrifugo/consumer_test.go`（新建）：内部测试覆盖按 channel 分发命中/未命中、Ready 状态机（全部订阅→Ready、部分→未 Ready、断线/重连重置）、未知 channel 告警路径。
-- `internal/config/config.go`：`CentrifugoConfig` 用 `Channels []string` 替换 `Channel`/`SubscriptionToken`；更新 `centrifugoFileConfig` 与 `parseCentrifugoConfig`（空列表默认 `["$device:events"]`、非空去重与非空校验）；更新注释与默认常量。
+- `internal/config/config.go`：`CentrifugoConfig` 用 `Channels []string` 替换 `Channel`/`SubscriptionToken`；更新 `centrifugoFileConfig` 与 `parseCentrifugoConfig`（空列表默认 `["$device:event"]`、非空去重与非空校验）；更新注释与默认常量。
 - `internal/config/config_test.go`：同步配置用例（channels 默认值/自定义、移除 subscription_token 断言）。
 - `configs/config.example.yaml`：删除 `subscription_token`，`channel` 改为 `channels` 列表，更新注释说明自动订阅由 Connection Token 承载。
 - `cmd/dms-queue/main.go`：`runConsumer` 构造 Consumer 后，为 `cfg.Centrifugo.Channels` 注册 `deviceMessageHandler`，再 `Run`。
@@ -41,7 +41,7 @@
    - `Run` 中删除 `setupSubscription` 闭包与 `SubscriptionToken` 相关告警日志；`OnConnected` 只记录连接成功（含 `client_id`），不再调用任何订阅。
    - 注册事件：`OnConnecting`→Connecting；`OnConnected`→Connected 并重置 `subscribed`/`ready`；`OnDisconnected`→重置 `connected`/`ready`/`subscribed`；`OnSubscribed`→记录已订阅 channel，若 channel 不在 `cfg.Channels` 则 WARN，若 `cfg.Channels` 全部命中则置 `ready=true` 并日志；`OnPublication`→按 `event.Channel` 查 handler，命中则 `handler.Handle(ctx, data)`，未命中则 WARN（含 channel 与截断预览），不向上抛错。
    - 保持 `clientCfg` 重连配置、`client.Connect()`、`<-ctx.Done()`、`client.Close()` 不变。
-3. **配置层改造**：`CentrifugoConfig` 改为 `Channels []string`；`parseCentrifugoConfig` 对空列表取默认 `["$device:events"]`、对非空列表去空串与去重并校验非空；移除 `Channel` 与 `SubscriptionToken` 字段及相关注释；`config.example.yaml` 同步（删 `subscription_token`、`channel`→`channels`）。
+3. **配置层改造**：`CentrifugoConfig` 改为 `Channels []string`；`parseCentrifugoConfig` 对空列表取默认 `["$device:event"]`、对非空列表去空串与去重并校验非空；移除 `Channel` 与 `SubscriptionToken` 字段及相关注释；`config.example.yaml` 同步（删 `subscription_token`、`channel`→`channels`）。
 4. **装配**：`cmd/dms-queue/main.go` 的 `runConsumer` 中，`NewConsumer(cfg.Centrifugo, logger)` 后，遍历 `cfg.Centrifugo.Channels` 调用 `RegisterHandler` 注册 `NewDeviceMessageHandler(enqueueTask, logger)`，再 `consumer.Run(ctx)`。
 5. **测试**：新增 `consumer_test.go`，用 fake handler + 可注入的 enqueue 替身断言分发命中/未命中与 Ready 转移（含断线重置）；更新 `config_test.go` 配置用例。
 6. **文档**：`docs/development/decisions.md` 追加一条决策记录；`docs/centrifugo.md` 聚焦修订 §5.6 与 §11。
@@ -62,7 +62,7 @@
 - `gofmt -l .` 空输出；`go vet ./...` 全绿；`go build ./...` 成功。
 - `go test -count=1 ./...` 全通过（含新增 `consumer_test.go` 与更新后的 `config_test.go`）。
 - 静态断言：`internal/adapter/inbound/centrifugo` 内不再出现 `NewSubscription`/`.Subscribe(`/`SubscriptionToken`；`OnConnected` 回调内无订阅调用。
-- 手动冒烟（依赖真实 Centrifugo 环境，非 CI 强制）：配置正确 Connection Token（含 `$device:events`）启动 consumer，观察日志 `connected` → 各 channel `subscribed` → `ready`；发布一条设备消息确认入队 `device:message`，日志字段与改造前一致。
+- 手动冒烟（依赖真实 Centrifugo 环境，非 CI 强制）：配置正确 Connection Token（含 `$device:event`）启动 consumer，观察日志 `connected` → 各 channel `subscribed` → `ready`；发布一条设备消息确认入队 `device:message`，日志字段与改造前一致。
 
 ## Risks
 

@@ -1,0 +1,36 @@
+services:
+  queue-consumer:
+    image: registry.cn-qingdao.aliyuncs.com/gwd-repo/dms-server-queue:${DMS_QUEUE_IMAGE_TAG:-latest}
+    container_name: dms-server-queue-consumer
+    restart: unless-stopped
+
+    # 当前项目通过 consumer 入口启动后台消费进程
+    command: [ "consumer" ]
+
+    init: true
+    stop_grace_period: 35s
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    security_opt:
+      - no-new-privileges:true
+
+    volumes:
+      - ./configs/config.yaml:/app/configs/config.yaml:ro
+      - ./templates:/app/templates:ro
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pidof dms-server-queue > /dev/null
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

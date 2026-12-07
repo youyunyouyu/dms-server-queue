@@ -84,7 +84,7 @@
   - 引入 `centrifuge-go v0.13.0` 依赖（Centrifugo Protocol v5 SDK）
   - 新建 `internal/adapter/inbound/centrifugo/envelope.go`：ParseEnvelope/Validate/ToTaskPayload
   - 新建 `internal/adapter/inbound/centrifugo/consumer.go`：Run 主循环 + handlePublication
-  - 订阅 $device:events；重连由 SDK 内置 MinReconnectDelay/MaxReconnectDelay 控制
+  - 订阅 $device:event；重连由 SDK 内置 MinReconnectDelay/MaxReconnectDelay 控制
   - Context 取消优雅关闭；消费消息 → 校验 → 构造 EnqueueTask 请求 → 投递 Asynq
 - **Acceptance Criteria Addressed**: FC-1 到 FC-12, AC-1, AC-2, AC-5, AC-9, AC-10, AC-11
 - **Test Requirements**:
