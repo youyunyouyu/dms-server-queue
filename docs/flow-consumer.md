@@ -263,7 +263,7 @@ main() → os.Exit(0 或 1)
 
 | 通道 | 格式 | 构造方式 | 用途 |
 |---|---|---|---|
-| 汇总频道 | `$device:events` | config.Channels 列表（默认值） | Consumer 订阅 |
+| 汇总频道 | `$device:event` | config.Channels 列表（默认值） | Consumer 订阅 |
 | 响应频道 | `$connection:{connection_id}:response` | pushResult 动态拼接 | direct 模式推送 PHP 处理结果回设备 |
 | 业务幂等键 | `dmsq:biz:{event_id}` | BusinessIdempotencyStore 常量前缀 + event_id | direct 模式幂等 |
 | 投递幂等键 | `dmsq:idem:{producer}:{task_type}:{idempotency_key}` | IdempotencyStore + EnqueueTask | queue 模式幂等 |

@@ -31,7 +31,7 @@ const centrifugoSection = `centrifugo:
   enabled: true
   endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
   channels:
-    - "$device:events"
+    - "$device:event"
   token: "secret-connection-token"
   reconnect:
     enabled: true
@@ -529,8 +529,8 @@ centrifugo:
 	if !cfg.Centrifugo.Enabled {
 		t.Fatal("Centrifugo.Enabled = false, want true")
 	}
-	if len(cfg.Centrifugo.Channels) != 1 || cfg.Centrifugo.Channels[0] != "$device:events" {
-		t.Fatalf("Centrifugo.Channels = %v, want [\"$device:events\"]", cfg.Centrifugo.Channels)
+	if len(cfg.Centrifugo.Channels) != 1 || cfg.Centrifugo.Channels[0] != "$device:event" {
+		t.Fatalf("Centrifugo.Channels = %v, want [\"$device:event\"]", cfg.Centrifugo.Channels)
 	}
 }
 
@@ -542,8 +542,8 @@ centrifugo:
   endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
   channels:
     - "  "
-    - "$device:events"
-    - "$device:events"
+    - "$device:event"
+    - "$device:event"
     - "$device:status"
   token: "tok"
 `
@@ -552,7 +552,7 @@ centrifugo:
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	want := []string{"$device:events", "$device:status"}
+	want := []string{"$device:event", "$device:status"}
 	if len(cfg.Centrifugo.Channels) != len(want) {
 		t.Fatalf("Centrifugo.Channels = %v, want %v", cfg.Centrifugo.Channels, want)
 	}
@@ -600,7 +600,7 @@ centrifugo:
 // 字段在严格模式下必须被拒绝，促使部署配置迁移到 channels + 连接令牌自动订阅。
 func TestLoadCentrifugoRejectsLegacyFields(t *testing.T) {
 	legacyBlocks := []string{
-		"  channel: \"$device:events\"\n",
+		"  channel: \"$device:event\"\n",
 		"  subscription_token: \"sub\"\n",
 	}
 

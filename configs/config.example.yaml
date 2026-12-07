@@ -121,9 +121,9 @@ centrifugo:
   # enabled=true 时必填。
   endpoint: "ws://centrifugo.example.internal:8000/connection/websocket"
   # 期望被自动订阅的频道列表，应与连接令牌 token 中的 channels 保持一致。
-  # 用于 Consumer 的 Ready 判定与漂移告警；为空时默认 ["$device:events"]。
+  # 用于 Consumer 的 Ready 判定与漂移告警；为空时默认 ["$device:event"]。
   channels:
-    - "$device:events"
+    - "$device:event"
   # Consumer 连接令牌（服务端凭证，敏感值）；其中需携带上述 channels 以触发自动订阅。
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
   # 指数退避重连配置；enabled=true 时断开后自动重连。

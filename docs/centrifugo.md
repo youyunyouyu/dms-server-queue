@@ -67,7 +67,7 @@ flowchart TB
     D[设备 Device]
     C[Centrifugo Raw Device]
     P[设备专属频道<br/>$device:{id}:event]
-    A[设备汇总频道<br/>$device:events]
+    A[设备汇总频道<br/>$device:event]
     G[DMS Queue<br/>Centrifugo Consumer]
     U[EnqueueTask UseCase]
     R[(Redis)]
@@ -134,7 +134,7 @@ $device:{device_id}:cmd
 新增一个固定频道：
 
 ```text
-$device:events
+$device:event
 ```
 
 该频道用于向消息处理系统统一分发所有已认证设备的上行消息。
@@ -142,7 +142,7 @@ $device:events
 设备发送一条业务消息后，Centrifugo 执行双发布：
 
 1. 发布到原有设备专属频道 `$device:{device_id}:event`。
-2. 发布到新增汇总频道 `$device:events`。
+2. 发布到新增汇总频道 `$device:event`。
 
 示意：
 
@@ -151,13 +151,13 @@ $device:events
   |
   +--> $device:device-A:event
   |
-  +--> $device:events
+  +--> $device:event
 
 设备 B
   |
   +--> $device:device-B:event
   |
-  +--> $device:events
+  +--> $device:event
 ```
 
 这样可以同时满足：
@@ -255,7 +255,7 @@ sequenceDiagram
 要求：
 
 - 仅允许授权的 Queue Consumer 身份订阅。
-- 普通设备不能订阅 `$device:events`。
+- 普通设备不能订阅 `$device:event`。
 - 不应通过公开频道或匿名访问实现消息汇总。
 - 订阅授权通过连接令牌（Connection Token）的 `channels` claim 实现，使用独立的服务端身份；不再为每个频道单独签发订阅令牌。
 - 设备身份认证与 Queue Consumer 身份认证必须分离。
@@ -331,7 +331,7 @@ internal/
 |---|---|
 | client.go | Centrifugo 客户端连接管理 |
 | consumer.go | 消费消息、处理生命周期 |
-| handler_device_message.go | 按频道注册的消息 Handler（当前处理 `$device:events`） |
+| handler_device_message.go | 按频道注册的消息 Handler（当前处理 `$device:event`） |
 | envelope.go | Centrifugo 消息 Envelope 解析和校验 |
 | consumer_test.go | 消费逻辑测试 |
 | device_message.go | 设备消息任务定义 |
@@ -346,7 +346,7 @@ internal/
 订阅频道（自动订阅）：
 
 ```text
-$device:events
+$device:event
 ```
 
 Consumer 不主动调用订阅。订阅由 Centrifugo 在连接认证成功后，依据连接令牌（Connection Token）中的 `channels` claim 自动完成；Consumer 只需为每个期望频道注册一个 Handler，收到 Publication 后按 channel 分发到对应 Handler。
@@ -471,7 +471,7 @@ centrifugo:
   enabled: true
   endpoint: "ws://centrifugo:8000/connection/websocket"
   channels:
-    - "$device:events"
+    - "$device:event"
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
   reconnect:
     enabled: true
@@ -761,7 +761,7 @@ Queue Consumer 使用 Consumer Group 消费：
 
 ## 9.1 当前风险
 
-如果 Queue Gateway 部署多个副本，并且每个副本都订阅同一个 `$device:events` 频道，则可能出现每个副本都收到同一条消息的情况。
+如果 Queue Gateway 部署多个副本，并且每个副本都订阅同一个 `$device:event` 频道，则可能出现每个副本都收到同一条消息的情况。
 
 这会导致重复投递。
 
@@ -856,7 +856,7 @@ centrifugo:
   enabled: true
   endpoint: "${CENTRIFUGO_ENDPOINT}"
   channels:
-    - "$device:events"
+    - "$device:event"
   token: "${CENTRIFUGO_CONSUMER_TOKEN}"
 
 device_message:
@@ -940,7 +940,7 @@ device_message:
 
 1. 部署升级后的 Centrifugo。
 2. 验证设备专属频道仍然正常工作。
-3. 验证 `$device:events` 汇总频道正常发布。
+3. 验证 `$device:event` 汇总频道正常发布。
 4. 部署升级后的 `dms-server-queue`。
 5. 启用 Centrifugo Consumer。
 6. 验证 Asynq 任务入队。
@@ -972,7 +972,7 @@ device_message:
 1. 检查 `internal/rawdevice` 现有代码。
 2. 确认设备业务消息统一发布入口。
 3. 在 Envelope 中增加 `event_id`。
-4. 增加 `$device:events` 汇总频道。
+4. 增加 `$device:event` 汇总频道。
 5. 实现双发布。
 6. 配置汇总频道订阅权限。
 7. 补充单元测试和集成测试。
@@ -1008,7 +1008,7 @@ device_message:
 验收标准：
 
 - Consumer 能稳定连接 Centrifugo。
-- Consumer 能订阅 `$device:events`。
+- Consumer 能订阅 `$device:event`。
 - 收到消息后能成功投递 Asynq。
 - Worker 能消费 `device:message`。
 - Worker 能调用 PHP 内部接口。
@@ -1022,7 +1022,7 @@ device_message:
 |---|---|---|
 | D001 | 设备 WebSocket 接入 | 继续使用 Centrifugo |
 | D002 | 新增设备网关 | 不新增独立 Go 设备网关 |
-| D003 | 设备消息汇总 | 新增 `$device:events` |
+| D003 | 设备消息汇总 | 新增 `$device:event` |
 | D004 | 原有业务频道 | 保持 `$device:{device_id}:event` |
 | D005 | 消息格式 | 统一 Raw Device Envelope |
 | D006 | 事件唯一标识 | 服务端生成 event_id |
@@ -1040,7 +1040,7 @@ device_message:
 以下事项属于具体实现前需要核实的技术细节，不应由开发人员自行假设：
 
 1. Centrifugo `dev` 分支 Raw Device 实际发布接口及 Broker 调用方式。
-2. `$device:events` 在当前 Centrifugo 配置体系中的合法频道和权限配置方式。
+2. `$device:event` 在当前 Centrifugo 配置体系中的合法频道和权限配置方式。
 3. Queue Consumer 使用的 Centrifugo Client Protocol 版本及 WebSocket 地址。
 4. 当前 `dms-server-queue` 的任务 Envelope、Idempotency 实现和 Task Registry 具体字段。
 5. Asynq 当前任务完成后的 Redis 清理及 MySQL 记录机制如何适配新任务。

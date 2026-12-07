@@ -132,7 +132,7 @@ type MySQLConfig struct {
 // Token 是连接令牌（敏感值），其中携带的 channels claim 由 Centrifugo 在连接认证后
 // 自动完成订阅；Consumer 不再主动订阅，也不再使用单独的订阅令牌。
 // Channels 是 Consumer 期望被自动订阅的频道列表，用于 Ready 判定与 Token/配置漂移告警，
-// 应与连接令牌中的 channels 保持一致；空列表默认 ["$device:events"]。
+// 应与连接令牌中的 channels 保持一致；空列表默认 ["$device:event"]。
 // Reconnect 控制指数退避重连：InitialDelay 起步，最大 MaxDelay。
 // Publish 是 Centrifugo HTTP API Publish 配置，用于 direct 模式下推送 PHP 处理结果。
 type CentrifugoConfig struct {
@@ -196,7 +196,7 @@ const (
 const (
 	defaultCentrifugoReconnectInitialDelay = 1 * time.Second
 	defaultCentrifugoReconnectMaxDelay     = 30 * time.Second
-	defaultCentrifugoChannel               = "$device:events"
+	defaultCentrifugoChannel               = "$device:event"
 	defaultCentrifugoPublishTimeout        = 5 * time.Second
 )
 
@@ -870,7 +870,7 @@ func parseMySQLDuration(raw string, defaultValue time.Duration, key string) (tim
 
 // parseCentrifugoConfig 校验 centrifugo 节并应用默认值。
 // 整节缺失（raw == nil）时返回 Enabled=false 的零值，Consumer 不启动。
-// 节存在且 enabled=true 时，endpoint 必填；channels 空取默认 ["$device:events"]，
+// 节存在且 enabled=true 时，endpoint 必填；channels 空取默认 ["$device:event"]，
 // 非空时去空串、去重；reconnect 子节空时默认启用重连并应用初始/最大延迟。
 func parseCentrifugoConfig(raw *centrifugoFileConfig) (CentrifugoConfig, error) {
 	if raw == nil {

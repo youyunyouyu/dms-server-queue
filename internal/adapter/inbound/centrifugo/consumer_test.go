@@ -97,11 +97,11 @@ func (f *fakeHandler) callCount() int {
 // =============================================================================
 
 func TestDispatchRoutesToRegisteredHandler(t *testing.T) {
-	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:events"}}, nopLogger{})
+	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:event"}}, nopLogger{})
 	h := &fakeHandler{}
-	c.RegisterHandler("$device:events", h)
+	c.RegisterHandler("$device:event", h)
 
-	c.dispatch(context.Background(), "$device:events", []byte(`{"hello":"world"}`))
+	c.dispatch(context.Background(), "$device:event", []byte(`{"hello":"world"}`))
 
 	if got := h.callCount(); got != 1 {
 		t.Fatalf("registered handler call count = %d, want 1", got)
@@ -112,9 +112,9 @@ func TestDispatchRoutesToRegisteredHandler(t *testing.T) {
 }
 
 func TestDispatchUnknownChannelIsDropped(t *testing.T) {
-	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:events"}}, nopLogger{})
+	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:event"}}, nopLogger{})
 	h := &fakeHandler{}
-	c.RegisterHandler("$device:events", h)
+	c.RegisterHandler("$device:event", h)
 
 	// 未注册 Handler 的频道：不 panic、不调用任何 handler。
 	c.dispatch(context.Background(), "$device:unregistered", []byte(`{}`))
@@ -126,7 +126,7 @@ func TestDispatchUnknownChannelIsDropped(t *testing.T) {
 
 func TestDispatchUnknownChannelLogsWarn(t *testing.T) {
 	log := &recordingLogger{}
-	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:events"}}, log)
+	c := NewConsumer(config.CentrifugoConfig{Enabled: true, Channels: []string{"$device:event"}}, log)
 
 	c.dispatch(context.Background(), "$device:ghost", []byte(`{}`))
 
